@@ -39,7 +39,7 @@ export default function Home() {
   }
 
   if (!user) {
-    return <SignIn onLogin={(t) => { localStorage.setItem('everyday_ai_token', t); setToken(t); api.auth.me().then(r => r.ok && r.json().then(d => setUser(d.user))); }} />;
+    return <SignIn onLogin={(t) => { localStorage.setItem('everyday_ai_token', t); setToken(t); api.auth.me().then(async r => { if (r.ok) { const d = await r.json(); setUser(d.user); } }); }} />;
   }
 
   return (
@@ -53,7 +53,7 @@ export default function Home() {
         }}
       />
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-4 sm:px-6">
+        <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white pl-14 pr-4 md:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <span className="truncate font-bold text-slate-900">Askora</span>
             <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">

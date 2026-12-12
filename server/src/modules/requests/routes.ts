@@ -13,7 +13,7 @@
 
 import { Router } from 'express';
 import { body, param } from 'express-validator';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, requireRole } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validation.js';
 import { asyncHandler } from '../../middleware/error.js';
 import {
@@ -28,13 +28,20 @@ import {
 } from './service.js';
 
 const router = Router();
+import { updateDraft } from './workflow.js';
+router.post('/:id/details', authenticate, requireRole('customer'), [param('id').isUUID(), body('attributes').isObject()], validate,
+  asyncHandler(async (req, res) => {
+    const result = await updateDraft(req.user!.id, req.params.id, req.body.attributes);
+    res.json(result.data);
+  }));
 
 router.post(
   '/',
   authenticate,
+  requireRole('customer'),
   [
     body('category_slug').isString().notEmpty(),
-    body('raw_text').optional().isString(),
+    body('raw_text').optional().isString().isLength({ max: 5000 }),
     body('attributes').optional().isObject(),
     body('conversation_id').optional().isUUID(),
     body('city').optional().isString(),
@@ -59,7 +66,7 @@ router.post(
       return;
     }
 
-    res.status(201).json(outcome.data);
+    res.status(outcome.httpStatus).json(outcome.data);
   })
 );
 
@@ -105,7 +112,7 @@ router.post(
     res.json({
       ...outcome.data,
       notice:
-        'Sent to matching providers. This is not a confirmed booking until a provider accepts.',
+        'Sent to matching providers. This is not a confirmed booking until you accept a provider offer.',
     });
   })
 );
@@ -128,11 +135,12 @@ router.post(
 router.post(
   '/:id/offers',
   authenticate,
+  requireRole('provider'),
   [
     param('id').isUUID(),
-    body('price').isFloat({ gt: 0 }),
+    body('price').isFloat({ gt: 0, max: 10000000 }),
     body('eta_minutes').optional().isInt({ min: 0 }),
-    body('message').optional().isString(),
+    body('message').optional().isString().isLength({ max: 1000 }),
   ],
   validate,
   asyncHandler(async (req, res) => {
@@ -162,6 +170,9 @@ router.get(
       res.status(404).json({ error: 'not_found', message: 'Request not found' });
       return;
     }
+    if (request.customer_id !== req.user!.id && !['admin', 'support'].includes(req.user!.role)) {
+      res.status(403).json({ message: 'You do not own this request' }); return;
+    }
     const offers = await listOffers(req.params.id);
     res.json({ offers });
   })
@@ -170,15 +181,16 @@ router.get(
 router.post(
   '/:id/offers/:offerId/accept',
   authenticate,
-  [param('id').isUUID(), param('offerId').isUUID()],
+  [param('id').isUUID(), param('offerId').isUUID(), body('confirmation').equals('true')],
   validate,
   asyncHandler(async (req, res) => {
+    if (req.body.confirmation !== true) { res.status(400).json({ message: 'Explicit confirmation is required' }); return; }
     const outcome = await acceptOffer(req.user!.id, req.params.id, req.params.offerId);
     if (!outcome.ok) {
       res.status(outcome.httpStatus).json({ error: outcome.code, message: outcome.message });
       return;
     }
-    res.status(201).json({
+    res.status(outcome.httpStatus).json({
       ...outcome.data,
       notice: 'Order confirmed by the provider offer. This is now a real order record.',
     });

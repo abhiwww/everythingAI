@@ -11,7 +11,7 @@ interface RateLimitEntry {
   resetAt: number;
 }
 
-const store = new Map<string, RateLimitEntry>();
+
 
 function getWindowKey(windowMs: number): number {
   return Math.floor(Date.now() / windowMs);
@@ -22,12 +22,14 @@ export function rateLimit(options: {
   max?: number;
   message?: string;
 }) {
+  const store = new Map<string, RateLimitEntry>();
   const windowMs = options.windowMs ?? 60 * 1000; // 1 minute
   const max = options.max ?? 60; // 60 requests per window
   const message = options.message ?? 'Too many requests, please try again later';
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    const key = (req as any).requestId ?? req.ip ?? 'unknown';
+    for (const [key, value] of store) if (value.resetAt < Date.now()) store.delete(key);
+    const key = req.ip ?? 'unknown';
     const window = getWindowKey(windowMs);
     const storeKey = `${key}:${window}`;
 
@@ -54,16 +56,4 @@ export function rateLimit(options: {
     res.setHeader('X-RateLimit-Reset', String(entry.resetAt));
     next();
   };
-}
-
-/** Cleanup old entries periodically to prevent memory growth */
-const cleanupInterval = setInterval(() => {
-  const now = Date.now();
-  for (const [k, v] of store.entries()) {
-    if (v.resetAt < now) store.delete(k);
-  }
-}, 5 * 60 * 1000);
-
-if (typeof process !== 'undefined' && process.env.NODE_ENV === 'test') {
-  cleanupInterval.unref();
 }

@@ -6,7 +6,7 @@
  */
 
 import { v4 as uuidv4 } from 'uuid';
-import { db } from '../../db/index.js';
+import { db, isPostgresConfigured } from '../../db/index.js';
 import { getCategory, type CategoryDefinition } from '../../domain/taxonomy.js';
 import {
   checkCompliance,
@@ -24,6 +24,7 @@ import {
   type PriceEstimate,
   type RequestStatus,
 } from '../../domain/request-flow.js';
+import { confirmRequest as confirmPersistentRequest } from './workflow.js';
 import { logger } from '../../logger.js';
 
 export interface RequestRow {
@@ -155,6 +156,10 @@ function describeCategory(category: CategoryDefinition) {
 export async function createRequest(
   input: CreateRequestInput
 ): Promise<Outcome<CreateRequestData>> {
+  if (input.conversationId) {
+    const conversation = await db().query('SELECT customer_id FROM conversations WHERE id = $1', [input.conversationId]);
+    if (conversation.rows[0]?.customer_id !== input.customerId) return deny(403, 'forbidden', 'You do not own this conversation');
+  }
   const category = getCategory(input.categorySlug);
   if (!category) {
     return deny(404, 'unknown_category', `Unknown category: ${input.categorySlug}`);
@@ -269,6 +274,7 @@ export async function confirmRequest(
   customerId: string,
   requestId: string
 ): Promise<Outcome<{ request: RequestRow; compliance: ComplianceDecision }>> {
+  if (isPostgresConfigured()) return confirmPersistentRequest(customerId, requestId);
   const row = await getRequestRow(requestId);
   if (!row) return deny(404, 'not_found', 'Request not found');
   if (row.customer_id !== customerId) return deny(403, 'forbidden', 'You do not own this request');
@@ -322,207 +328,4 @@ export async function confirmRequest(
   };
 }
 
-export async function cancelRequest(
-  customerId: string,
-  requestId: string
-): Promise<Outcome<{ request: RequestRow }>> {
-  const row = await getRequestRow(requestId);
-  if (!row) return deny(404, 'not_found', 'Request not found');
-  if (row.customer_id !== customerId) return deny(403, 'forbidden', 'You do not own this request');
-  if (row.status === 'completed' || row.status === 'cancelled') {
-    return deny(409, 'invalid_state', `Request is already ${row.status}`);
-  }
-
-  const result = await db().query(
-    'UPDATE requests SET status = $1, cancelled_at = now(), updated_at = now() WHERE id = $2 RETURNING *',
-    ['cancelled', requestId]
-  );
-  return { ok: true, httpStatus: 200, data: { request: normaliseRequest(result.rows[0] as RequestRow)! } };
-}
-
-export async function createOffer(input: {
-  providerUserId: string;
-  requestId: string;
-  price: number;
-  etaMinutes?: number;
-  message?: string;
-}): Promise<Outcome<{ offer: Record<string, unknown> }>> {
-  const providerResult = await db().query(
-    'SELECT id, verification_status FROM provider_profiles WHERE user_id = $1',
-    [input.providerUserId]
-  );
-  const provider = providerResult.rows[0];
-  if (!provider) return deny(403, 'not_a_provider', 'No provider profile for this account');
-
-  const request = await getRequestRow(input.requestId);
-  if (!request) return deny(404, 'not_found', 'Request not found');
-  if (request.status !== 'matching' && request.status !== 'quoted') {
-    return deny(409, 'invalid_state', `Request is ${request.status}; offers are not open`);
-  }
-
-  const category = getCategory(request.category_slug);
-  if (!category) return deny(409, 'unknown_category', 'Unknown category');
-
-  const eligibility = checkProviderEligibility({
-    category,
-    provider: { verificationStatus: provider.verification_status },
-  });
-  if (eligibility.decision !== 'allow') {
-    await audit('provider', String(provider.id), category.slug, eligibility);
-    return { ok: false, httpStatus: 403, code: eligibility.code, message: eligibility.message };
-  }
-
-  const id = uuidv4();
-  const result = await db().query(
-    `INSERT INTO request_offers (id, request_id, provider_id, price, eta_minutes, message, status)
-     VALUES ($1,$2,$3,$4,$5,$6,'offered') RETURNING *`,
-    [id, input.requestId, provider.id, input.price, input.etaMinutes ?? null, input.message ?? null]
-  );
-
-  await db().query('UPDATE requests SET status = $1, updated_at = now() WHERE id = $2', [
-    'quoted',
-    input.requestId,
-  ]);
-
-  return { ok: true, httpStatus: 201, data: { offer: result.rows[0] } };
-}
-
-export async function listOffers(requestId: string): Promise<Record<string, unknown>[]> {
-  const result = await db().query(
-    'SELECT * FROM request_offers WHERE request_id = $1 ORDER BY created_at ASC LIMIT 50',
-    [requestId]
-  );
-  return result.rows;
-}
-
-export async function acceptOffer(
-  customerId: string,
-  requestId: string,
-  offerId: string
-): Promise<Outcome<{ order: OrderRow }>> {
-  const request = await getRequestRow(requestId);
-  if (!request) return deny(404, 'not_found', 'Request not found');
-  if (request.customer_id !== customerId) return deny(403, 'forbidden', 'You do not own this request');
-
-  const offerResult = await db().query('SELECT * FROM request_offers WHERE id = $1', [offerId]);
-  const offer = offerResult.rows[0] as
-    | { id: string; request_id: string; provider_id: string; price: string; status: string }
-    | undefined;
-  if (!offer || offer.request_id !== requestId) return deny(404, 'not_found', 'Offer not found');
-  if (offer.status !== 'offered') return deny(409, 'invalid_state', `Offer is ${offer.status}`);
-
-  const providerResult = await db().query(
-    'SELECT id, verification_status FROM provider_profiles WHERE id = $1',
-    [offer.provider_id]
-  );
-  const provider = providerResult.rows[0];
-  const category = getCategory(request.category_slug);
-  if (!category) return deny(409, 'unknown_category', 'Unknown category');
-
-  const eligibility = checkProviderEligibility({
-    category,
-    provider: { verificationStatus: provider?.verification_status },
-  });
-  if (eligibility.decision !== 'allow') {
-    await audit('provider', String(offer.provider_id), category.slug, eligibility);
-    return { ok: false, httpStatus: 403, code: eligibility.code, message: eligibility.message };
-  }
-
-  const orderId = uuidv4();
-  const orderResult = await db().query(
-    `INSERT INTO orders
-      (id, request_id, offer_id, customer_id, provider_id, category_slug, status, total, currency, attributes)
-     VALUES ($1,$2,$3,$4,$5,$6,'confirmed',$7,'INR',$8::jsonb)
-     RETURNING *`,
-    [
-      orderId,
-      requestId,
-      offerId,
-      customerId,
-      offer.provider_id,
-      category.slug,
-      offer.price,
-      JSON.stringify(request.attributes ?? {}),
-    ]
-  );
-
-  await db().query('UPDATE request_offers SET status = $1 WHERE id = $2', ['accepted', offerId]);
-  await db().query(
-    'UPDATE requests SET status = $1, confirmed_at = now(), updated_at = now() WHERE id = $2',
-    ['confirmed', requestId]
-  );
-  await db().query(
-    `INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, reason)
-     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-    [uuidv4(), orderId, null, 'confirmed', customerId, 'customer', 'Customer accepted provider offer']
-  );
-
-  return { ok: true, httpStatus: 201, data: { order: normaliseOrder(orderResult.rows[0] as OrderRow)! } };
-}
-
-export async function getOrderRow(orderId: string): Promise<OrderRow | null> {
-  const result = await db().query('SELECT * FROM orders WHERE id = $1', [orderId]);
-  return normaliseOrder(result.rows[0] as OrderRow);
-}
-
-export async function listOrders(customerId: string): Promise<OrderRow[]> {
-  const result = await db().query(
-    'SELECT * FROM orders WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 50',
-    [customerId]
-  );
-  return (result.rows as OrderRow[]).map((r) => normaliseOrder(r)!).filter(Boolean);
-}
-
-export async function advanceOrder(input: {
-  actorId: string;
-  actorRole: string;
-  orderId: string;
-  to: OrderStatus;
-  reason?: string;
-}): Promise<Outcome<{ order: OrderRow }>> {
-  const order = await getOrderRow(input.orderId);
-  if (!order) return deny(404, 'not_found', 'Order not found');
-
-  const isStaff = input.actorRole === 'admin' || input.actorRole === 'support';
-  if (!isStaff) {
-    const providerResult = await db().query(
-      'SELECT id FROM provider_profiles WHERE user_id = $1',
-      [input.actorId]
-    );
-    const providerId = providerResult.rows[0]?.id;
-    if (!providerId || providerId !== order.provider_id) {
-      return deny(403, 'forbidden', 'Only the assigned provider can update this order');
-    }
-  }
-
-  if (!canOrderTransition(order.status, input.to)) {
-    return deny(409, 'invalid_transition', `Cannot move order from ${order.status} to ${input.to}`);
-  }
-
-  const result = await db().query(
-    `UPDATE orders SET status = $1,
-       completed_at = CASE WHEN $1 = 'completed' THEN now() ELSE completed_at END,
-       cancelled_at = CASE WHEN $1 = 'cancelled' THEN now() ELSE cancelled_at END,
-       updated_at = now()
-     WHERE id = $2 RETURNING *`,
-    [input.to, input.orderId]
-  );
-
-  await db().query(
-    `INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, reason)
-     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-    [uuidv4(), input.orderId, order.status, input.to, input.actorId, input.actorRole, input.reason ?? null]
-  );
-
-  if (input.to === 'in_progress') {
-    await db().query('UPDATE requests SET status = $1 WHERE id = $2', ['fulfilling', order.request_id]);
-  }
-  if (input.to === 'completed') {
-    await db().query('UPDATE requests SET status = $1, completed_at = now() WHERE id = $2', [
-      'completed',
-      order.request_id,
-    ]);
-  }
-
-  return { ok: true, httpStatus: 200, data: { order: normaliseOrder(result.rows[0] as OrderRow)! } };
-}
+export { cancelRequest, createOffer, listOffers, acceptOffer, getOrderRow, listOrders, advanceOrder } from './workflow.js';

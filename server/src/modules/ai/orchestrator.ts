@@ -12,6 +12,7 @@
  */
 
 import { config, isDemoMode } from '../../config.js';
+import { WorkflowError } from '../../db/transaction.js';
 import { db } from '../../db/index.js';
 import { logger } from '../../logger.js';
 import type { Intent, ToolName } from '../../types/index.js';
@@ -166,8 +167,7 @@ function categoriesHelp(): string {
     .slice(0, 12)
     .map((c) => `• ${c.name} — ${c.examples[0]}`);
   return (
-    'I can arrange almost anything legal in Bengaluru — goods, food, vehicles, home services, ' +
-    'workers, repairs, personal services and planning. For example:\n' +
+    'Booking is currently available for home cleaning in Bengaluru. Other categories below are discovery previews, not live booking services. For example:\n' +
     lines.join('\n') +
     '\n\nTell me what you need in your own words. I will work out the category, ask for the missing details, ' +
     'get you quotes, and only confirm after you approve.'
@@ -204,7 +204,7 @@ async function handleConfirmation(
     return baseResponse({
       reply:
         `Sent your ${category?.name ?? 'request'} to matching providers. ` +
-        'You will see offers here. **Nothing is confirmed yet** — it becomes a real order only when you accept a provider\'s offer.',
+        'Open My Bookings to review offers. **Nothing is confirmed yet** — it becomes a booking only when you accept a provider\'s offer.',
       intent: intentFor(category ?? null),
       tools_used: ['confirm_request'],
       card: {
@@ -383,11 +383,14 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
       },
     });
   } catch (err) {
+    if (err instanceof WorkflowError) {
+      const pending = await loadPending(input.conversationId);
+      return baseResponse({ reply: `${err.message} Open My Bookings to complete the request or review its latest status.`, intent: 'local_service', card: pending?.request_id ? { type: 'request_draft', request_id: pending.request_id } : undefined });
+    }
     logger.error({ err, conversationId: input.conversationId }, 'Concierge failed — returning safe fallback');
     return baseResponse({
       reply:
-        "Something went wrong on my side, so I haven't created or changed anything. " +
-        'Please try again in a moment.',
+        'I could not finish processing that message. Check My Bookings for the latest status before trying again.',
       intent: 'other',
     });
   }

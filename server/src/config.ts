@@ -13,6 +13,12 @@ function optional(name: string, fallback: string): string {
   return process.env[name] ?? fallback;
 }
 
+if (process.env.NODE_ENV === 'production') {
+  required('DATABASE_URL');
+  const secret = required('JWT_ACCESS_SECRET');
+  if (secret.length < 32 || secret.includes('change-me')) throw new Error('JWT_ACCESS_SECRET must be a strong secret of at least 32 characters');
+  required('WEB_BASE_URL');
+}
 export const config = {
   nodeEnv: optional('NODE_ENV', 'development'),
   port: parseInt(optional('PORT', '4000'), 10),
@@ -52,10 +58,10 @@ export const config = {
   featureDriving: optional('FEATURE_DRIVING', 'true') === 'true',
   featureGardening: optional('FEATURE_GARDENING', 'true') === 'true',
   featurePayments: optional('FEATURE_PAYMENTS', 'false') === 'true',
-  featureVoice: optional('FEATURE_VOICE', 'false') === 'false',
+  featureVoice: optional('FEATURE_VOICE', 'false') === 'true',
   featureTravel: optional('FEATURE_TRAVEL', 'true') === 'true',
 
-  isDemo: optional('AI_ENABLED', 'false') !== 'true',
+  isDemo: optional('DEMO_MODE', 'true') === 'true' || !process.env.DATABASE_URL,
 } as const;
 
 export function isProduction(): boolean {

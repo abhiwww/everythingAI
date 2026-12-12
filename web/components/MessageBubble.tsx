@@ -74,6 +74,7 @@ export function MessageBubble({
           </div>
         )}
         <div className="prose-sm max-w-full break-words whitespace-pre-wrap">{content}</div>
+        {meta.card?.request_id && <a className="mt-3 block font-medium underline" href="/bookings">Complete details, review offers and track this request</a>}
 
         {warning && (
           <div className="mt-2 flex items-center gap-2 text-xs text-amber-700 bg-amber-50/50 rounded px-2 py-1 border border-amber-100">

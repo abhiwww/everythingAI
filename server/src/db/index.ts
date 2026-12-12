@@ -39,6 +39,7 @@ function getPool(): Pool {
 
 export function db(): DbClient {
   if (!isPostgresConfigured()) {
+    if (process.env.NODE_ENV === 'production') throw new Error('DATABASE_URL is required in production');
     return memoryDb();
   }
   return getPool();
@@ -293,3 +294,5 @@ function queryDelete(text: string, params: unknown[]) {
   }
   return { rows: [], rowCount: 0, command: 'DELETE', fields: [], oid: 0 };
 }
+
+export async function closeDatabase(): Promise<void> { if (pool) { await pool.end(); pool = null; } }

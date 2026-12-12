@@ -10,23 +10,27 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import type { SignOptions } from 'jsonwebtoken';
+import { createHash } from 'node:crypto';
 
 const router = Router();
 
-function issueToken(user: { id: string; email?: string; role: string }): string {
-  return jwt.sign(
+async function issueToken(user: { id: string; email?: string; role: string }): Promise<string> {
+  const token = jwt.sign(
     { sub: user.id, email: user.email, role: user.role },
     config.jwtAccessSecret as string,
-    { expiresIn: config.jwtAccessTtl } as SignOptions
+    { expiresIn: config.jwtAccessTtl, jwtid: uuidv4(), algorithm: 'HS256' } as SignOptions
   );
+  const expiry = (jwt.decode(token) as { exp: number }).exp;
+  await db().query('INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1,$2,$3)', [user.id, createHash('sha256').update(token).digest('hex'), new Date(expiry * 1000).toISOString()]);
+  return token;
 }
 
-function hashPassword(password: string): string {
-  return bcrypt.hashSync(password, 10);
+function hashPassword(password: string): Promise<string> {
+  return bcrypt.hash(password, 10);
 }
 
-function comparePassword(plain: string, hash: string): boolean {
-  return bcrypt.compareSync(plain, hash);
+function comparePassword(plain: string, hash: string): Promise<boolean> {
+  return bcrypt.compare(plain, hash);
 }
 
 /** POST /auth/register */
@@ -34,7 +38,7 @@ router.post(
   '/register',
   [
     body('email').isEmail().normalizeEmail(),
-    body('password').isLength({ min: 8 }),
+    body('password').isLength({ min: 8, max: 72 }),
     body('role').optional().isIn(['customer', 'provider']),
   ],
   validate,
@@ -48,14 +52,14 @@ router.post(
     }
 
     const id = uuidv4();
-    const passwordHash = hashPassword(password);
+    const passwordHash = await hashPassword(password);
     await db().query(
       'INSERT INTO users (id, email, password_hash, role, is_active) VALUES ($1, $2, $3, $4, true) RETURNING id, email, role',
       [id, email, passwordHash, role]
     );
 
-    const token = issueToken({ id, email, role });
-    logger.info({ userId: id, email, role }, 'User registered');
+    const token = await issueToken({ id, email, role });
+    logger.info({ userId: id, role }, 'User registered');
 
     res.status(201).json({
       user: { id, email, role },
@@ -80,7 +84,7 @@ router.post(
       [email]
     );
     const user = result.rows[0];
-    if (!user || !comparePassword(password, user.password_hash)) {
+    if (!user || !await comparePassword(password, user.password_hash)) {
       res.status(401).json({ error: 'unauthorized', message: 'Invalid credentials' });
       return;
     }
@@ -89,7 +93,7 @@ router.post(
       return;
     }
 
-    const token = issueToken({ id: user.id, email: user.email, role: user.role });
+    const token = await issueToken({ id: user.id, email: user.email, role: user.role });
     res.json({
       user: { id: user.id, email: user.email, role: user.role },
       token,
@@ -98,8 +102,8 @@ router.post(
 );
 
 /** POST /auth/logout */
-router.post('/logout', authenticate, asyncHandler(async (_req, res) => {
-  // In a real implementation, revoke the session token here.
+router.post('/logout', authenticate, asyncHandler(async (req, res) => {
+  await db().query('DELETE FROM sessions WHERE token_hash = $1', [createHash('sha256').update(req.headers.authorization!.slice(7)).digest('hex')]);
   res.json({ message: 'Logged out' });
 }));
 

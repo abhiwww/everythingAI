@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: server/package-lock.json
       - run: npm ci
@@ -41,19 +41,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: mobile/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
 
   web:
-    name: web — types (tracking)
+    name: web — production build
     runs-on: ubuntu-latest
-    # TODO: remove continue-on-error once the pre-existing TypeScript errors in
-    # web/app/page.tsx, web/app/providers/page.tsx, web/components/Chat.tsx and
-    # web/components/MessageBubble.tsx are fixed. Tracked in tasks/todo.md.
-    continue-on-error: true
     defaults:
       run:
         working-directory: web
@@ -61,11 +57,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
+
+      - run: npm run build
 
   migrations:
     name: migrations — fresh database
@@ -95,3 +93,17 @@ jobs:
         env:
           PGPASSWORD: everyday
         run: psql -h 127.0.0.1 -U everyday -d everyday_ai -v ON_ERROR_STOP=1 -f migrations/002_universal_platform.sql
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --prefix server
+      - run: npm ci --prefix web
+      - run: npm --prefix web run build
+      - run: npx playwright install --with-deps chromium
+        working-directory: server
+      - run: npm run test:integration
+        working-directory: server
+        env:
+          TEST_DATABASE_URL: postgresql://everyday:everyday@127.0.0.1:5432/postgres
+          BROWSER_TEST: 'true'

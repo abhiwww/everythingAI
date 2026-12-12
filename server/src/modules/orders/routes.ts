@@ -30,7 +30,7 @@ router.get(
   '/',
   authenticate,
   asyncHandler(async (req, res) => {
-    const orders = await listOrders(req.user!.id);
+    const orders = await listOrders(req.user!.id, req.user!.role);
     res.json({ orders });
   })
 );

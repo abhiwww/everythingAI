@@ -19,3 +19,8 @@ DS_Store
 .expo-shared/
 .expo-verify/
 *.tsbuildinfo
+
+# Local verification data
+work/
+playwright-report/
+test-results/

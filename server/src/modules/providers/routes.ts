@@ -6,7 +6,26 @@ import { asyncHandler } from '../../middleware/error.js';
 import { db } from '../../db/index.js';
 import { v4 as uuidv4 } from 'uuid';
 
+import { providerInbox } from '../requests/workflow.js';
+import { transaction, WorkflowError } from '../../db/transaction.js';
 const router = Router();
+router.get('/inbox', authenticate, requireRole('provider'), asyncHandler(async (req, res) => {
+  res.json({ requests: await providerInbox(req.user!.id) });
+}));
+router.post('/onboard', authenticate, requireRole('provider'), [
+  body('display_name').isString().trim().isLength({ min: 2, max: 100 }),
+  body('service_areas').isArray({ min: 1, max: 20 }),
+  body('service_areas.*').isString().trim().isLength({ min: 2, max: 100 }),
+], validate, asyncHandler(async (req, res) => {
+  const provider = await transaction(async c => {
+    const existing = await c.query('SELECT id FROM provider_profiles WHERE user_id = $1', [req.user!.id]);
+    if (existing.rows[0]) throw new WorkflowError(409, 'Profile already exists');
+    const result = await c.query("INSERT INTO provider_profiles (user_id, display_name, service_areas, languages) VALUES ($1,$2,$3,ARRAY['en']) RETURNING *", [req.user!.id, req.body.display_name, req.body.service_areas]);
+    await c.query("INSERT INTO provider_capabilities (provider_id, category_slug) VALUES ($1,'house_cleaning')", [result.rows[0].id]);
+    return result.rows[0];
+  });
+  res.status(201).json({ provider, message: 'Profile submitted. Admin verification is required before you can offer services.' });
+}));
 
 /** POST /providers/register — provider onboarding (documents uploaded separately) */
 router.post(

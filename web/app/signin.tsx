@@ -65,24 +65,24 @@ export function SignIn({ onLogin }: SignInProps) {
         </p>
 
         <form onSubmit={handleLogin} className="space-y-3">
-          <label className="label">Email</label>
+          <label className="label" htmlFor="signin-email">Email</label>
           <input
             className="input"
-            type="email"
+            type="email" id="signin-email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             required
           />
-          <label className="label">Password</label>
+          <label className="label" htmlFor="signin-password">Password</label>
           <input
             className="input"
-            type="password"
+            type="password" id="signin-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             required
           />
-          <label className="label">I am a</label>
-          <select
+          <label className="label" htmlFor="signin-role">I am a</label>
+          <select id="signin-role"
             className="input"
             value={role}
             onChange={(e) => setRole(e.target.value as 'customer' | 'provider')}

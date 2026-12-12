@@ -50,6 +50,7 @@ function AppStack() {
 
   return (
     <Stack.Navigator
+      initialRouteName={user?.role === 'provider' ? 'ProviderRequests' : user?.role === 'admin' || user?.role === 'support' ? 'AdminConsole' : 'CustomerTabs'}
       screenOptions={{
         headerStyle: { backgroundColor: '#1f2937' },
         headerTintColor: '#fff',

@@ -19,22 +19,21 @@ interface NavItem {
 }
 
 export function Sidebar({ user, onLogout }: { user: any; onLogout: () => void }) {
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
 
   const items: NavItem[] = [
     { label: 'Chat', href: '/', icon: MessageSquare },
-    { label: 'My Bookings', href: '/bookings', icon: Calendar },
-    { label: 'Addresses', href: '/addresses', icon: Building2 },
-    { label: 'Profile', href: '/profile', icon: User },
+    { label: user?.role === 'provider' ? 'Provider workspace' : 'My Bookings', href: user?.role === 'provider' ? '/providers/requests' : '/bookings', icon: Calendar },
     { label: 'Support', href: '/support', icon: Mail },
   ];
 
   const adminItems: NavItem[] = [
     { label: 'Admin Console', href: '/admin', icon: Shield },
-    { label: 'Audit Log', href: '/admin/audit', icon: Settings },
   ];
 
   return (
+    <>
+    {collapsed && <button type="button" aria-label="Open navigation" aria-expanded={false} className="fixed left-2 top-3 z-40 rounded-lg border bg-white px-2 py-1 md:hidden" onClick={() => setCollapsed(false)}>☰</button>}
     <aside
       className={`fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-slate-200 bg-white transition-transform duration-300 md:static md:translate-x-0 ${
         collapsed ? '-translate-x-full' : 'translate-x-0'
@@ -94,5 +93,6 @@ export function Sidebar({ user, onLogout }: { user: any; onLogout: () => void })
         </button>
       </div>
     </aside>
+    </>
   );
 }

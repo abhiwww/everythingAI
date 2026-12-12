@@ -15,6 +15,7 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
     'Content-Type': 'application/json',
     ...(init.headers as Record<string, string> || {}),
   };
+  if (!token && typeof window !== 'undefined') token = localStorage.getItem('everyday_ai_token');
   if (token) headers.Authorization = `Bearer ${token}`;
 
   const res = await fetch(`${API_BASE}${path}`, {

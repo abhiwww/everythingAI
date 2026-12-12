@@ -18,12 +18,12 @@ import adminRoutes from './modules/admin/routes.js';
 import catalogRoutes from './modules/catalog/routes.js';
 import requestRoutes from './modules/requests/routes.js';
 import orderRoutes from './modules/orders/routes.js';
-import { db } from './db/index.js';
+import { db, isPostgresConfigured } from './db/index.js';
 
 const app = express();
 
 // Trust proxy (for accurate client IPs behind load balancers)
-app.set('trust proxy', 1);
+app.set('trust proxy', process.env.TRUST_PROXY_HOPS ? Number(process.env.TRUST_PROXY_HOPS) : false);
 
 // Security middleware
 app.use(helmet());
@@ -45,9 +45,10 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
 
 // Health check
 app.get('/health', asyncHandler(async (_req: Request, res: Response) => {
-  const dbOk = await checkDatabase();
-  res.json({
-    status: dbOk ? 'ok' : 'degraded',
+  const configured = isPostgresConfigured();
+  const dbOk = configured && await checkDatabase();
+  res.status(configured && !dbOk ? 503 : 200).json({
+    status: dbOk ? 'ok' : configured ? 'degraded' : 'demo',
     service: 'everyday-ai-server',
     version: '1.0.0-mvp',
     environment: config.nodeEnv,
@@ -77,7 +78,12 @@ app.use('/api/v1/services', catalogueRoutes);
 app.use('/api/v1/providers', providerRoutes);
 app.use('/api/v1/matching', matchingRoutes);
 app.use('/api/v1/quotes', quoteRoutes);
-app.use('/api/v1/bookings', bookingRoutes);
+// The legacy write path lacks booking integrity. Keep history readable only.
+app.use('/api/v1/bookings', (req, res, next) => {
+  if (req.method !== 'GET') { res.status(410).json({ message: 'Use requests and provider offers to create or update a booking.' }); return; }
+  next();
+}, bookingRoutes);
+app.use('/api/v1/support/tickets', supportRoutes);
 app.use('/api/v1/support', supportRoutes);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/catalog', catalogRoutes);
