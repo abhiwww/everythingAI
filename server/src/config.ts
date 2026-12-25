@@ -14,10 +14,16 @@ function optional(name: string, fallback: string): string {
 }
 
 if (process.env.NODE_ENV === 'production') {
+  if (process.env.DEMO_MODE !== 'false') throw new Error('Production requires DEMO_MODE=false');
+  if (process.env.FEATURE_PAYMENTS === 'true') throw new Error('Payment processing is not configured');
   required('DATABASE_URL');
+  required('REDIS_URL');
   const secret = required('JWT_ACCESS_SECRET');
-  if (secret.length < 32 || secret.includes('change-me')) throw new Error('JWT_ACCESS_SECRET must be a strong secret of at least 32 characters');
-  required('WEB_BASE_URL');
+  if (secret.length < 32 || /change-me|dev-only/i.test(secret)) {
+    throw new Error('JWT_ACCESS_SECRET must be a strong secret of at least 32 characters');
+  }
+  const web = required('WEB_BASE_URL');
+  if (!web.startsWith('https://')) throw new Error('WEB_BASE_URL must use https:// in production');
 }
 export const config = {
   nodeEnv: optional('NODE_ENV', 'development'),
@@ -58,8 +64,15 @@ export const config = {
   featureDriving: optional('FEATURE_DRIVING', 'true') === 'true',
   featureGardening: optional('FEATURE_GARDENING', 'true') === 'true',
   featurePayments: optional('FEATURE_PAYMENTS', 'false') === 'true',
+  featureMarket: optional('FEATURE_MARKET', 'true') === 'true',
   featureVoice: optional('FEATURE_VOICE', 'false') === 'true',
   featureTravel: optional('FEATURE_TRAVEL', 'true') === 'true',
+
+  // OTP delivery. `log` is for local development only; production requires a provider.
+  smsProvider: optional('SMS_PROVIDER', 'log'),
+  twilioAccountSid: optional('TWILIO_ACCOUNT_SID', ''),
+  twilioAuthToken: optional('TWILIO_AUTH_TOKEN', ''),
+  twilioFrom: optional('TWILIO_FROM', ''),
 
   isDemo: optional('DEMO_MODE', 'true') === 'true' || !process.env.DATABASE_URL,
 } as const;

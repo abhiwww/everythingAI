@@ -21,7 +21,7 @@ const labour = getCategory('general_labour')!;
 describe('Slot filling', () => {
   it('lists missing required attributes for a new request', () => {
     const missing = missingAttributes(cleaning, {});
-    expect(missing.map((m) => m.key).sort()).toEqual(['area', 'hours', 'scope']);
+    expect(missing.map((m) => m.key).sort()).toEqual(['address', 'area', 'budget_max', 'hours', 'scheduled_for', 'scope']);
   });
 
   it('fills hours and area from one message', () => {
@@ -34,7 +34,7 @@ describe('Slot filling', () => {
     const attrs = extractAttributes(
       cleaning,
       '2BHK deep clean, kitchen and bathrooms',
-      { hours: 2, area: 'Indiranagar' }
+      { hours: 2, area: 'Indiranagar', address: '12 Test Road', budget_max: 1200, scheduled_for: '2099-01-01T12:00:00Z' }
     );
     expect(attrs.scope).toContain('2BHK');
     expect(missingAttributes(cleaning, attrs)).toHaveLength(0);

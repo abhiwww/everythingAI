@@ -12,6 +12,7 @@ import { authenticate } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validation.js';
 import { asyncHandler } from '../../middleware/error.js';
 import { db } from '../../db/index.js';
+import { visibleOrder } from '../requests/workflow.js';
 import { advanceOrder, getOrderRow, listOrders } from '../requests/service.js';
 import type { OrderStatus } from '../../domain/request-flow.js';
 
@@ -50,7 +51,7 @@ router.get(
     const isCustomer = order.customer_id === req.user!.id;
     const isStaff = ['admin', 'support'].includes(req.user!.role);
     let isProvider = false;
-    if (!isCustomer && !isStaff) {
+    if (!isCustomer && !isStaff && req.user!.role === 'provider') {
       const provider = await db().query('SELECT id FROM provider_profiles WHERE user_id = $1', [
         req.user!.id,
       ]);
@@ -62,7 +63,7 @@ router.get(
       return;
     }
 
-    res.json({ order });
+    res.json({ order: visibleOrder(order, req.user!.role) });
   })
 );
 
@@ -83,7 +84,7 @@ router.post(
       res.status(outcome.httpStatus).json({ error: outcome.code, message: outcome.message });
       return;
     }
-    res.json(outcome.data);
+    res.json({ order: visibleOrder(outcome.data!.order, req.user!.role) });
   })
 );
 

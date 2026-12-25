@@ -1,0 +1,14 @@
+# Local setup and operations
+
+Use the nested repository root. Run npm ci separately under server, web and mobile. Use Node 24 for CI parity. The root commands are in TEST_MATRIX. Default development API and web ports are 4000 and 3000. Mobile needs EXPO_PUBLIC_API_BASE_URL pointing to the reachable API including /api/v1. Check device permissions independently.
+
+For local database-backed operation, use a new, UTF-8 PostgreSQL database. Set DATABASE_URL, JWT_ACCESS_SECRET and WEB_BASE_URL in the local environment, DEMO_MODE=true and FEATURE_PAYMENTS=false. With PostgreSQL CLI configured for that database, apply each migrations/*.sql in numeric order with ON_ERROR_STOP=1, then npm run seed:categories. The optional seed:demo is for disabled local examples only. Start npm run dev:server and npm run dev:web in separate terminals. Open /chat, /bookings and /providers/requests. Use a separate admin account established by an authorized operator, never a public role selector. Without DATABASE_URL the API uses volatile demo storage and scheduled fulfillment is unavailable.
+
+Compose alternative for fresh local volumes only: set JWT_ACCESS_SECRET locally and run docker compose up --build. Verify backend /live and /health, then web /api/health. Existing volumes skip initialization. Inventory applied migrations and back up before applying only missing forward migrations. Run 005 even where 003 appears complete. Never point the integration harness at a shared or production server. It creates and drops isolated databases.
+
+Private rollout checklist (untested)
+
+1. Confirm signed gates, private ingress, secrets, TLS, database privileges, region, active alerts, owner and rollback revision. Test encrypted backup restoration in isolation. Validate counts, orders, audit linkage and constraints. Record actual recovery time and data loss against approved targets.
+2. Rehearse migrations, locks and seed changes. Stop writers if needed. Apply reviewed SQL once in order. Verify readiness and synthetic sign-in, owner isolation and non-paying draft flow. Do not enable public traffic.
+3. Monitor readiness, errors, session denials, confirmation conflicts, unassigned jobs and incident queue. On a critical incident stop intake, assign an incident lead, contain access, preserve redacted evidence and notify authorized internal owners. Escalate disclosures to privacy/legal for review. Do not promise dispatch.
+4. FEATURE_CLEANING=false with restart stops new scheduled matching, offers and acceptance. Existing obligations still require staff. Isolate traffic at ingress for an emergency stop. Revert to a reviewed compatible artifact with chat disabled if ownership checks would regress. Keep additive columns and constraints. Restore to a separate database and reconcile before any cutover. Reopen only with owner approval and a recorded review.

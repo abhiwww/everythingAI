@@ -1,25 +1,18 @@
-# Everyday AI Concierge — Backend Dockerfile
-FROM node:20-alpine
-
+FROM node:24-bookworm-slim AS builder
 WORKDIR /app
-
-# Install dependencies
 COPY package.json package-lock.json ./
-RUN npm ci --only=production
-
-# Copy source
+RUN npm ci
 COPY src ./src
-COPY migrations ./migrations
 COPY scripts ./scripts
 COPY tsconfig.json ./
-
-# Build TypeScript
 RUN npm run build
 
-# Runtime
-ENV NODE_ENV=production
-ENV PORT=4000
-
+FROM node:24-bookworm-slim
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY --from=builder /app/dist ./dist
+ENV NODE_ENV=production PORT=4000
+USER node
 EXPOSE 4000
-
-CMD ["npm", "start"]
+CMD ["node", "dist/index.js"]

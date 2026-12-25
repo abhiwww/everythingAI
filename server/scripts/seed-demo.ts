@@ -1,68 +1,47 @@
 /**
  * Demo seed script.
- * Populates the in-memory / dev database with visibly labelled sample data.
+ * Populates a local PostgreSQL development database with visibly labelled sample data.
  * NEVER run this against production. Data is labelled "Demo data — not real".
  */
 
-import { db } from '../src/db/index.js';
+import { closeDatabase } from '../src/db/index.js';
+import { transaction } from '../src/db/transaction.js';
 import { config } from '../src/config.js';
-import { v4 as uuidv4 } from 'uuid';
+import { v5 as uuid } from 'uuid';
 
-const DEMO_NOTICE = 'Demo data — not real. Not for production.';
+const id = (key: string) => uuid('shopora.example.invalid/demo/' + key, uuid.URL);
 
 async function main() {
-  console.log('Seeding demo data...');
-  console.log(DEMO_NOTICE);
-
-  // Service categories
-  const cleaningId = uuidv4();
-  const drivingId = uuidv4();
-  const gardeningId = uuidv4();
-
-  await db().query(
-    `INSERT INTO service_categories (id, name, slug, description, is_active, requires_verification, min_age)
-     VALUES ($1,'Cleaning','cleaning','Home cleaning services',true,false,NULL),
-            ($2,'Driving','driving','Driver hire by hour or day',true,false,NULL),
-            ($3,'Gardening','gardening','Gardening and general household help',true,false,NULL)
-     ON CONFLICT (slug) DO NOTHING`,
-    [cleaningId, drivingId, gardeningId]
-  );
-
-  // Demo addresses
-  const addrId = uuidv4();
-  await db().query(
-    `INSERT INTO addresses (id, user_id, label, street, area, city, pincode, is_default)
-     VALUES ($1,'demo-customer-1','Home','123 Main Street','Indiranagar','Bengaluru','560038',true)
-     ON CONFLICT DO NOTHING`,
-    [addrId]
-  );
-
-  // Demo providers (visibly labelled)
-  const providers = [
-    { id: uuidv4(), name: 'Ravi Kumar — Cleaning', category: cleaningId, areas: ['Indiranagar','Koramangala'], rate: 10000 },
-    { id: uuidv4(), name: 'Sunita Rao — Driving', category: drivingId, areas: ['Indiranagar','Whitefield'], rate: 10000 },
-    { id: uuidv4(), name: 'Mohan Singh — Gardening', category: gardeningId, areas: ['HSR Layout','Indiranagar'], rate: 10000 },
-  ];
-
-  for (const p of providers) {
-    await db().query(
-      `INSERT INTO provider_profiles (id, user_id, display_name, categories, service_areas, languages, pricing_rules, availability, verification_status, rating_label)
-       VALUES ($1,'demo-provider-1',$2,ARRAY[$3]::uuid[],ARRAY[$4,$5]::text[],ARRAY['English','Kannada']::text[],
-               $6,'{}','verified',$7)
-       ON CONFLICT DO NOTHING`,
-      [p.id, `Demo provider — ${p.name}`, p.category, p.areas[0], p.areas[1],
-       JSON.stringify({ hourly_rate_paise: p.rate, minimum_callout_paise: p.rate }),
-       'Demo provider — new']
-    );
+  if (!['development', 'test'].includes(config.nodeEnv) || process.env.DEMO_MODE !== 'true' ||
+      !process.env.DATABASE_URL || !['localhost', '127.0.0.1', '[::1]'].includes(new URL(process.env.DATABASE_URL).hostname)) {
+    throw new Error('Requires explicit DEMO_MODE=true and a local development or test database.');
   }
-
-  console.log('Demo seed complete.');
-  console.log('Categories: Cleaning, Driving, Gardening');
-  console.log('Providers: 3 demo providers (verified, sample data)');
-  console.log(DEMO_NOTICE);
+  await transaction(async c => {
+    // No usable credentials or live worker eligibility for examples.
+    async function identity(slug: string, role: string) {
+      const userId = id(slug);
+      await c.query(`INSERT INTO users (id,email,password_hash,role,is_active)
+        VALUES ($1,$2,'disabled',$3,false) ON CONFLICT (id) DO NOTHING`,
+        [userId, slug + '@example.invalid', role]);
+      return userId;
+    }
+    const customer = await identity('customer','customer');
+    await c.query(`INSERT INTO addresses (id,user_id,label,street,area,city,pincode,is_default)
+      VALUES ($1,$2,'Demo','123 Example Street','Indiranagar','Bengaluru','560038',true)
+      ON CONFLICT (id) DO NOTHING`, [id('address'), customer]);
+    for (const name of ['Cleaning','Driving','Gardening']) {
+      const slug = name.toLowerCase();
+      await c.query(`INSERT INTO service_categories (id,name,slug,description)
+        VALUES ($1,$2,$3,'Demo category') ON CONFLICT (slug) DO NOTHING`, [id('category/'+slug),name,slug]);
+      const user = await identity(slug,'provider');
+      await c.query(`INSERT INTO provider_profiles (id,user_id,display_name,categories,service_areas,languages,rating_label)
+        SELECT $1,$2,$3,ARRAY[id],ARRAY['Indiranagar'],ARRAY['English','Kannada'],'Demo only'
+        FROM service_categories WHERE slug=$4 ON CONFLICT (id) DO NOTHING`,
+        [id('profile/'+slug),user,'Demo provider — '+name,slug]);
+    }
+  });
+  console.log('Demo fixtures ready. Accounts disabled, no real services.');
 }
 
-main().catch((err) => {
-  console.error('Seed failed:', err);
-  process.exit(1);
-});
+main().catch(() => { console.error('Demo seed failed. Check local database, migrations and demo settings.'); process.exitCode = 1; })
+  .finally(closeDatabase);

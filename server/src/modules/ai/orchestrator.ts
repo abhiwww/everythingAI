@@ -13,7 +13,10 @@
 
 import { config, isDemoMode } from '../../config.js';
 import { WorkflowError } from '../../db/transaction.js';
-import { db } from '../../db/index.js';
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { updateDraft } from '../requests/workflow.js';
+import { db, isPostgresConfigured } from '../../db/index.js';
 import { logger } from '../../logger.js';
 import type { Intent, ToolName } from '../../types/index.js';
 import { CATEGORIES, getCategory, resolveCategory, type AttributeSpec, type CategoryDefinition } from '../../domain/taxonomy.js';
@@ -24,7 +27,7 @@ import {
   isAffirmative,
   isNegative,
   missingAttributes,
-  summariseRequest,
+  validateAttributes,
   type PriceEstimate,
 } from '../../domain/request-flow.js';
 import { cancelRequest, confirmRequest, createRequest } from '../requests/service.js';
@@ -33,6 +36,8 @@ export interface OrchestrateInput {
   conversationId: string;
   customerId: string;
   customerMessage: string;
+  requestId?: string;
+  draftVersion?: string;
 }
 
 export interface ConciergeCard {
@@ -42,6 +47,7 @@ export interface ConciergeCard {
   missing?: { key: string; label: string; type: string; options?: string[] }[];
   estimate?: PriceEstimate;
   request_id?: string;
+  draft_version?: string;
   compliance?: ComplianceDecision;
 }
 
@@ -64,6 +70,7 @@ interface PendingState {
   attributes?: Record<string, unknown>;
   raw_text?: string;
   request_id?: string;
+  draft_version?: string;
 }
 
 const DEMO_NOTE = '\n\n[Demo mode — sample data only. No real availability, fulfilment, payments or deliveries.]';
@@ -110,41 +117,20 @@ function money(n: number): string {
 }
 
 function formatEstimate(estimate: PriceEstimate): string {
-  const unitText =
-    estimate.unit === 'per_hour' ? ' / hour'
-    : estimate.unit === 'per_day' ? ' / day'
-    : estimate.unit === 'per_item' ? ' / item'
-    : '';
+  const unitText = ' total';
   return `${money(estimate.min)}–${money(estimate.max)}${unitText} (${estimate.disclaimer})`;
 }
 
 async function loadPending(conversationId: string): Promise<PendingState | null> {
-  try {
-    const result = await db().query('SELECT workflow_context FROM conversations WHERE id = $1', [
-      conversationId,
-    ]);
-    const ctx = result.rows[0]?.workflow_context;
-    if (ctx && typeof ctx === 'object' && ctx.pending) return ctx.pending as PendingState;
-    if (typeof ctx === 'string') {
-      const parsed = JSON.parse(ctx);
-      if (parsed?.pending) return parsed.pending as PendingState;
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Could not load conversation context');
-  }
-  return null;
+  const result = await db().query('SELECT workflow_context FROM conversations WHERE id = $1', [conversationId]);
+  const ctx = result.rows[0]?.workflow_context;
+  return (typeof ctx === 'string' ? JSON.parse(ctx) : ctx)?.pending ?? null;
 }
 
 async function savePending(conversationId: string, pending: PendingState | null): Promise<void> {
-  try {
-    const ctx = pending ? { pending } : {};
-    await db().query('UPDATE conversations SET workflow_context = $1::jsonb, updated_at = now() WHERE id = $2', [
-      JSON.stringify(ctx),
-      conversationId,
-    ]);
-  } catch (err) {
-    logger.warn({ err }, 'Could not save conversation context');
-  }
+  const ctx = pending ? { pending } : {};
+  await db().query('UPDATE conversations SET workflow_context = $1::jsonb, updated_at = now() WHERE id = $2',
+    [JSON.stringify(ctx), conversationId]);
 }
 
 function baseResponse(partial: Partial<OrchestrateResponse> & { reply: string }): OrchestrateResponse {
@@ -218,7 +204,8 @@ async function handleConfirmation(
   }
 
   if (isNegative(message)) {
-    await cancelRequest(input.customerId, pending.request_id);
+    if (isPostgresConfigured()) await cancelRequest(input.customerId, pending.request_id);
+    else await db().query('UPDATE requests SET status = $1 WHERE id = $2', ['cancelled', pending.request_id]);
     await savePending(input.conversationId, null);
     return baseResponse({
       reply: 'Cancelled — nothing was booked and no provider was contacted.',
@@ -231,16 +218,12 @@ async function handleConfirmation(
 
 export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateResponse> {
   const message = input.customerMessage.trim();
-  const pending = await loadPending(input.conversationId);
+  let pending = await loadPending(input.conversationId);
 
   try {
-    // 1. Confirmation / cancellation of a draft awaiting approval.
-    if (pending?.request_id) {
-      const handled = await handleConfirmation(input, pending);
-      if (handled) return handled;
-    }
-
-    // 2. Hard blocks always run first.
+    if (input.requestId && (input.requestId !== pending?.request_id || !input.draftVersion || input.draftVersion !== pending.draft_version))
+      throw new WorkflowError(409, 'That card is out of date. Review My Bookings.');
+    // Hard blocks always run before draft actions.
     const preCompliance = checkCompliance({ text: message, category: null });
     if (preCompliance.decision === 'block') {
       await savePending(input.conversationId, null);
@@ -252,9 +235,31 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
       });
     }
 
-    // 3. Resolve the category from the message.
     const resolution = resolveCategory(message);
-    if (!resolution.category) {
+    const current = pending?.category_slug ? getCategory(pending.category_slug) : undefined;
+    const detail = /^(address|scope|budget)\s*:/i.test(message);
+    const category = (detail && current) || resolution.category || current;
+    if (pending?.request_id && current && category === current) {
+      if (isPostgresConfigured()) {
+        const { rows } = await db().query(
+          'SELECT status, attributes FROM requests WHERE id = $1 AND customer_id = $2 FOR UPDATE',
+          [pending.request_id, input.customerId]);
+        const row = rows[0];
+        if (!row || !['collecting_details','awaiting_confirmation'].includes(row.status) ||
+            !isDeepStrictEqual(row.attributes, pending.attributes)) {
+          await savePending(input.conversationId, null);
+          if (!resolution.category || detail || input.requestId) {
+            return baseResponse({ reply: 'This draft changed. Review its latest details in My Bookings before continuing.' });
+          }
+          pending = null;
+        }
+      }
+      if (pending && (!isAffirmative(message) || !missingAttributes(current, pending.attributes ?? {}).length)) {
+        const handled = await handleConfirmation(input, pending);
+        if (handled) return handled;
+      }
+    }
+    if (!category) {
       if (/\b(what can you|what do you|help|options|categories|menu)\b/i.test(message)) {
         return baseResponse({
           reply: categoriesHelp(),
@@ -271,7 +276,6 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
       });
     }
 
-    const category = resolution.category;
     const categoryCard = { slug: category.slug, name: category.name, provider_role: category.providerRole };
 
     // 4. Continue an in-progress draft, or start a new one.
@@ -307,11 +311,35 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
       });
     }
 
+    if (category.slug !== 'house_cleaning' || !config.featureCleaning) {
+      await savePending(input.conversationId, null);
+      return baseResponse({ reply: category.name + ' is a preview. No request was sent.',
+        card: { type: 'categories', category: categoryCard } });
+    }
+    const validation = validateAttributes(category, attributes, { requireAll: false });
+    if (!validation.ok) {
+      return baseResponse({ reply: validation.errors.join(' '), requires_followup: true,
+        card: { type: 'needs_details', category: categoryCard, attributes: existing,
+          missing: missingAttributes(category, existing) } });
+    }
     // 6. Still missing details?
     const missing = missingAttributes(category, attributes);
+    const previousId = continuing ? pending?.request_id : undefined;
     if (missing.length > 0) {
+      let requestId = previousId;
+      if (isPostgresConfigured() && attributes.hours && attributes.scope && attributes.area) {
+        if (requestId) {
+          await updateDraft(input.customerId, requestId, attributes, true);
+        } else {
+          const draft = await createRequest({ customerId: input.customerId, categorySlug: category.slug,
+            attributes, conversationId: input.conversationId, rawText });
+          if (!draft.ok) throw new WorkflowError(draft.httpStatus, draft.message!);
+          requestId = draft.data!.request!.id;
+        }
+      }
       await savePending(input.conversationId, {
         category_slug: category.slug,
+        request_id: requestId,
         attributes,
         raw_text: rawText,
       });
@@ -321,12 +349,14 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
         requires_followup: true,
         followup_questions: missing.map((m) => m.label),
         tools_used: ['resolve_category'],
-        card: { type: 'needs_details', category: categoryCard, attributes, missing },
+        card: { type: 'needs_details', category: categoryCard, attributes, missing, request_id: requestId },
       });
     }
 
     // 7. Everything present → create the draft, then ask for explicit approval.
-    const outcome = await createRequest({
+    const outcome = previousId && isPostgresConfigured()
+      ? await updateDraft(input.customerId, previousId, attributes)
+      : await createRequest({
       customerId: input.customerId,
       categorySlug: category.slug,
       rawText,
@@ -346,23 +376,29 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
     }
 
     const request = outcome.data!.request!;
+    const draftVersion = randomUUID();
     await savePending(input.conversationId, {
       category_slug: category.slug,
       attributes,
       raw_text: rawText,
       request_id: request.id,
+      draft_version: draftVersion,
     });
 
     const estimate = outcome.data!.estimate ?? estimatePrice(category, attributes);
+    const when = new Date(String(attributes.scheduled_for)).toLocaleString('en-IN', {
+      dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata',
+    });
 
     return baseResponse({
       reply:
-        `Here's the draft:\n\n` +
-        `**${category.name}** · ${category.providerRole}\n` +
-        `${summariseRequest(category, attributes)}\n` +
-        `Estimate: ${formatEstimate(estimate)}\n\n` +
-        'Reply **YES** to send this to providers, or tell me what to change. ' +
-        'Nothing is booked until you approve and a provider accepts.',
+        `Review your home cleaning request\n\n` +
+        `${attributes.scope} · ${attributes.hours} hours\n` +
+        `${attributes.address}, ${attributes.area}\n` +
+        `${when} IST\n` +
+        `Budget up to ${money(Number(attributes.budget_max))}\n` +
+        `Estimate ${formatEstimate(estimate)}\n\n` +
+        'Reply YES to request offers. You choose whether to accept an offer.',
       intent: intentFor(category),
       requires_followup: true,
       tools_used: ['resolve_category', 'create_request'],
@@ -375,6 +411,7 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
       },
       card: {
         type: 'request_draft',
+        draft_version: draftVersion,
         request_id: request.id,
         category: categoryCard,
         attributes,
@@ -383,10 +420,7 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
       },
     });
   } catch (err) {
-    if (err instanceof WorkflowError) {
-      const pending = await loadPending(input.conversationId);
-      return baseResponse({ reply: `${err.message} Open My Bookings to complete the request or review its latest status.`, intent: 'local_service', card: pending?.request_id ? { type: 'request_draft', request_id: pending.request_id } : undefined });
-    }
+    if (isPostgresConfigured() || err instanceof WorkflowError) throw err;
     logger.error({ err, conversationId: input.conversationId }, 'Concierge failed — returning safe fallback');
     return baseResponse({
       reply:

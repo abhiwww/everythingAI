@@ -8,7 +8,7 @@ export function validate(req: Request, res: Response, next: NextFunction): void 
       error: 'validation_error',
       message: 'Invalid request parameters',
       details: errors.array().map((e) => ({
-        field: 'param' in e ? (e.param as string) : 'unknown',
+        field: 'path' in e ? e.path : 'unknown',
         message: typeof e.msg === 'string' ? e.msg : 'invalid',
       })),
     });

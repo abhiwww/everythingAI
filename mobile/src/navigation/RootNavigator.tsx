@@ -13,6 +13,7 @@ import { useAuth } from '../context/AuthContext';
 
 import SignInScreen from '../screens/SignInScreen';
 import ChatScreen from '../screens/ChatScreen';
+import MarketScreen from '../screens/MarketScreen';
 import BookingsScreen from '../screens/BookingsScreen';
 import ProviderScreen from '../screens/ProviderScreen';
 import AdminScreen from '../screens/AdminScreen';
@@ -21,6 +22,7 @@ const Stack = createStackNavigator();
 const Tab = createBottomTabNavigator();
 
 function CustomerTabs() {
+  const { user } = useAuth();
   return (
     <Tab.Navigator
       screenOptions={{
@@ -29,7 +31,8 @@ function CustomerTabs() {
         headerShown: false,
       }}
     >
-      <Tab.Screen name="Chat" component={ChatScreen} options={{ title: 'Chat' }} />
+      {__DEV__ && <Tab.Screen name="Market" component={MarketScreen} />}
+      {user?.role === 'customer' && <Tab.Screen name="Chat" component={ChatScreen} options={{ title: 'Chat' }} />}
       <Tab.Screen name="Bookings" component={BookingsScreen} options={{ title: 'Bookings' }} />
     </Tab.Navigator>
   );
@@ -50,7 +53,7 @@ function AppStack() {
 
   return (
     <Stack.Navigator
-      initialRouteName={user?.role === 'provider' ? 'ProviderRequests' : user?.role === 'admin' || user?.role === 'support' ? 'AdminConsole' : 'CustomerTabs'}
+      initialRouteName={user?.role === 'admin' || user?.role === 'support' ? 'AdminConsole' : 'CustomerTabs'}
       screenOptions={{
         headerStyle: { backgroundColor: '#1f2937' },
         headerTintColor: '#fff',
@@ -60,7 +63,7 @@ function AppStack() {
       <Stack.Screen
         name="CustomerTabs"
         component={CustomerTabs}
-        options={{ title: 'Askora' }}
+        options={{ title: 'ShoporA' }}
       />
       {isProviderOrStaff && (
         <>

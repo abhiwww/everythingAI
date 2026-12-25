@@ -18,23 +18,41 @@ import adminRoutes from './modules/admin/routes.js';
 import catalogRoutes from './modules/catalog/routes.js';
 import requestRoutes from './modules/requests/routes.js';
 import orderRoutes from './modules/orders/routes.js';
-import { db, isPostgresConfigured } from './db/index.js';
+import marketRoutes from './modules/market/routes.js';
+import { db, isPostgresConfigured, closeDatabase } from './db/index.js';
+import { assertRedisReady, closeRedis } from './redis.js';
 
 const app = express();
+app.disable('x-powered-by');
 
 // Trust proxy (for accurate client IPs behind load balancers)
 app.set('trust proxy', process.env.TRUST_PROXY_HOPS ? Number(process.env.TRUST_PROXY_HOPS) : false);
 
+const allowedOrigins = new Set(
+  [config.webBaseUrl, ...(process.env.CORS_ORIGINS ?? '').split(',')]
+    .map((value) => value.trim())
+    .filter(Boolean),
+);
+
 // Security middleware
 app.use(helmet());
-app.use(cors({ origin: config.webBaseUrl, credentials: true }));
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Same-origin requests / native apps send no Origin header.
+      callback(null, !origin || allowedOrigins.has(origin));
+    },
+    credentials: true,
+  }),
+);
 app.use(express.json({ limit: '1mb' }));
 
-// Rate limiting on auth and chat endpoints
-app.use('/api/v1/auth/', rateLimit({ windowMs: 60 * 1000, max: 30 }));
-app.use('/api/v1/conversations/', rateLimit({ windowMs: 60 * 1000, max: 60 }));
-app.use('/api/v1/requests/', rateLimit({ windowMs: 60 * 1000, max: 60 }));
-app.use('/api/v1/catalog/', rateLimit({ windowMs: 60 * 1000, max: 120 }));
+// Layered rate limiting: a broad API ceiling plus stricter buckets.
+app.use('/api/v1/', rateLimit({ windowMs: 60 * 1000, max: 300, name: 'api' }));
+app.use('/api/v1/auth/', rateLimit({ windowMs: 60 * 1000, max: 120, name: 'auth' }));
+app.use('/api/v1/conversations/', rateLimit({ windowMs: 60 * 1000, max: 60, name: 'conversations' }));
+app.use('/api/v1/requests/', rateLimit({ windowMs: 60 * 1000, max: 60, name: 'requests' }));
+app.use('/api/v1/catalog/', rateLimit({ windowMs: 60 * 1000, max: 120, name: 'catalog' }));
 
 // Request ID + logging
 app.use(requestId);
@@ -42,6 +60,9 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
   logger.debug({ method: req.method, path: req.path, requestId: (req as any).requestId }, 'Incoming request');
   next();
 });
+
+// Liveness only checks the process. Health includes database readiness.
+app.get('/live', (_req, res) => res.json({ status: 'alive' }));
 
 // Health check
 app.get('/health', asyncHandler(async (_req: Request, res: Response) => {
@@ -57,15 +78,20 @@ app.get('/health', asyncHandler(async (_req: Request, res: Response) => {
     payments_enabled: config.featurePayments,
     timestamp: new Date().toISOString(),
     checks: {
-      database: dbOk ? 'connected' : 'in_memory_demo',
+      database: dbOk ? 'connected' : configured ? 'not_ready' : 'in_memory_demo',
     },
   });
 }));
 
 async function checkDatabase(): Promise<boolean> {
   try {
-    await db().query('SELECT 1');
-    return true;
+    const { rows } = await db().query(`SELECT current_setting('server_encoding') = 'UTF8'
+      AND EXISTS (SELECT FROM categories WHERE slug = 'house_cleaning')
+      AND EXISTS (SELECT FROM information_schema.columns WHERE table_schema = current_schema()
+        AND table_name = 'messages' AND column_name = 'turn_sequence')
+      AND EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'orders'::regclass
+        AND conname = 'orders_provider_slot_exclusion') AS ready`);
+    return rows[0]?.ready === true;
   } catch {
     return false;
   }
@@ -89,6 +115,15 @@ app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/catalog', catalogRoutes);
 app.use('/api/v1/requests', requestRoutes);
 app.use('/api/v1/orders', orderRoutes);
+// Marketplace is production-backed (PostgreSQL + Redis). The demo store is
+// never reachable when NODE_ENV=production or DATABASE_URL is absent there.
+if (config.featureMarket) {
+  app.use('/api/v1/market', marketRoutes);
+} else {
+  app.use('/api/v1/market', (_req, res) => {
+    res.status(503).json({ error: 'disabled', message: 'Marketplace is temporarily unavailable.' });
+  });
+}
 
 // 404
 app.use(notFound);
@@ -98,25 +133,52 @@ app.use(errorHandler);
 
 let server: any = null;
 
+async function start(): Promise<void> {
+  await assertRedisReady();
+  await new Promise<void>((resolve, reject) => {
+    server = app.listen(config.port, () => {
+      logger.info(
+        {
+          port: config.port,
+          env: config.nodeEnv,
+          demo_mode: isDemoMode(),
+          market: config.featureMarket,
+        },
+        'ShoporA server started',
+      );
+      resolve();
+    });
+    server.once('error', reject);
+  });
+  // Bound slow clients (slow-loris) at the Node layer as well as the proxy.
+  if (server) {
+    server.headersTimeout = 20_000;
+    server.requestTimeout = 30_000;
+    server.keepAliveTimeout = 5_000;
+  }
+}
+
 if (process.env.NODE_ENV !== 'test') {
-  server = app.listen(config.port, () => {
-    logger.info({
-      port: config.port,
-      env: config.nodeEnv,
-      demo_mode: isDemoMode(),
-    }, 'Everyday AI Concierge server started');
+  start().catch((error) => {
+    logger.fatal({ err: error }, 'Server failed to start');
+    process.exit(1);
   });
 }
 
 export { server };
 export default app;
 
-// Graceful shutdown
-process.on('SIGTERM', () => {
-  logger.info('SIGTERM received — shutting down');
-  server?.close(() => process.exit(0));
-});
-process.on('SIGINT', () => {
-  logger.info('SIGINT received — shutting down');
-  server?.close(() => process.exit(0));
-});
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info(`${signal} received — shutting down`);
+  await new Promise<void>((resolve) => {
+    if (!server) return resolve();
+    server.close(() => resolve());
+  });
+  await Promise.allSettled([closeRedis(), closeDatabase()]);
+  process.exit(0);
+}
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));

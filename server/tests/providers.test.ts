@@ -31,7 +31,7 @@ describe('Providers', () => {
     categoryId = uuidv4();
     await db().query(
       `INSERT INTO service_categories (id, name, slug, description, is_active)
-       VALUES ($1,'Cleaning','cleaning','Home cleaning',true,false,null)`,
+       VALUES ($1,'Cleaning','cleaning','Home cleaning',true)`,
       [categoryId]
     );
   });

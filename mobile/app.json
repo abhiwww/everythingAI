@@ -1,15 +1,41 @@
 {
   "expo": {
-    "name": "Askora",
+    "name": "ShoporA",
+    "plugins": [
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Use your position for nearby ShoporA requests when you choose GPS."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Choose a request reference for your accepted partner.",
+          "microphonePermission": false,
+          "cameraPermission": false
+        }
+      ],
+      "expo-secure-store"
+    ],
     "slug": "everyday-ai-mobile",
-    "version": "1.0.0-mvp",
+    "scheme": "shopora",
+    "version": "1.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
-    "assetBundlePatterns": ["**/*"],
+    "assetBundlePatterns": [
+      "**/*"
+    ],
     "ios": {
       "bundleIdentifier": "com.everydayai.concierge",
-      "buildNumber": "1.0.0",
-      "supportsTablet": false
+      "buildNumber": "1",
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        },
+        "NSLocalNetworkUsageDescription": "ShoporA connects to your local development API while testing on your network."
+      }
     },
     "android": {
       "package": "com.everydayai.concierge",

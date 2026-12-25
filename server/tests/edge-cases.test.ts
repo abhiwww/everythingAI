@@ -12,12 +12,13 @@ describe('Booking boundary safeguards',()=>{
     expect(canOrderTransition('in_progress','completed')).toBe(true);
     expect(canOrderTransition('cancelled','in_progress')).toBe(false);
   });
-  it('rate limits by IP even when request IDs change',()=>{
-    const limit=rateLimit({max:1});
-    const res:any={status:jest.fn().mockReturnThis(),json:jest.fn(),setHeader:jest.fn()};
-    const next=jest.fn();
-    limit({ip:'test-ip',requestId:'one'} as any,res,next);
-    limit({ip:'test-ip',requestId:'two'} as any,res,next);
-    expect(next).toHaveBeenCalledTimes(1); expect(res.status).toHaveBeenCalledWith(429);
+  it('rate limits by IP even when request IDs change', async () => {
+    const limit = rateLimit({ max: 1 });
+    const res: any = { status: jest.fn().mockReturnThis(), json: jest.fn(), setHeader: jest.fn() };
+    const next = jest.fn();
+    await limit({ ip: 'test-ip', requestId: 'one' } as any, res, next);
+    await limit({ ip: 'test-ip', requestId: 'two' } as any, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(res.status).toHaveBeenCalledWith(429);
   });
 });

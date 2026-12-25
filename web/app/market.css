@@ -1,0 +1,632 @@
+.market {
+  --ink: #102f2b;
+  --green: #00785a;
+  --edge: #dfe7e3;
+  min-height: 100dvh;
+  background: #fcfdfb;
+  color: var(--ink);
+  font:
+    15px/1.5 'Segoe UI',
+    Arial,
+    sans-serif;
+}
+.market .shell {
+  width: min(1180px, 92%);
+  margin: auto;
+}
+.market header {
+  background: white;
+  border-bottom: 1px solid var(--edge);
+}
+.market
+  :is(
+    .row,
+    .topbar,
+    nav,
+    nav button,
+    .brand,
+    .account,
+    .bell,
+    .go,
+    .light,
+    .eyebrow,
+    .location,
+    .money,
+    .sectionTitle button,
+    .ideas button,
+    footer,
+    .toast
+  ) {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.market .topbar,
+.market .spread {
+  justify-content: space-between;
+}
+.market .topbar {
+  height: 80px;
+}
+.market .brand {
+  font-size: 28px;
+  letter-spacing: -1.5px;
+  font-weight: 800;
+}
+.market :is(.brand span, .account b, .tiles span, .close) {
+  display: grid;
+  place-items: center;
+}
+.market .brand span {
+  background: var(--green);
+  color: #dbff8d;
+  width: 39px;
+  height: 39px;
+  border-radius: 14px 14px 14px 4px;
+}
+.market nav {
+  gap: 32px;
+  height: 100%;
+}
+.market nav button {
+  height: 100%;
+  border-bottom: 3px solid transparent;
+  padding: 3px 2px 0;
+  font-weight: 600;
+  color: #596964;
+}
+.market nav svg {
+  width: 18px;
+}
+.market nav button.current {
+  border-color: var(--green);
+  color: var(--green);
+}
+.market nav b,
+.market .account b {
+  background: #d9f5e8;
+  color: var(--green);
+  border-radius: 50%;
+  padding: 2px 7px;
+}
+.market .account,
+.market .bell,
+.market .light {
+  border: 1px solid var(--edge);
+  border-radius: 30px;
+  padding: 9px 16px;
+  font-weight: 600;
+  background: white;
+}
+.market .bell {
+  padding: 10px;
+  position: relative;
+}
+.market .bell i {
+  position: absolute;
+  top: 6px;
+  right: 7px;
+  background: #f28b4f;
+  width: 9px;
+  height: 9px;
+  border-radius: 100%;
+}
+.market .account:has(b) {
+  padding: 4px 10px 4px 4px;
+}
+.market .account b {
+  width: 34px;
+  height: 34px;
+}
+.market .hero {
+  background: #e2f5ec url(/rider.svg) no-repeat right bottom;
+  background-size: auto 98%;
+  border-radius: 30px;
+  margin-top: 34px;
+  overflow: hidden;
+}
+.market .intro {
+  padding: 46px 0 48px 4.5%;
+  width: 58%;
+  position: relative;
+}
+.market .eyebrow {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 1.7px;
+  text-transform: uppercase;
+  color: #16664e;
+}
+.market .eyebrow span {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #099b69;
+  box-shadow: 0 0 0 4px #c9eddc;
+  margin: 0 4px;
+}
+.market h1 {
+  font-size: clamp(42px, 5vw, 70px);
+  line-height: 1.13;
+  font-weight: 750;
+  letter-spacing: -0.061em;
+  margin: 15px 0 12px;
+}
+.market em {
+  font-family: Georgia, serif;
+  color: var(--green);
+  font-weight: 500;
+  letter-spacing: -0.065em;
+}
+.market .intro p {
+  font-size: 17px;
+  color: #415d55;
+}
+.market .compose {
+  margin-top: 29px;
+  background: white;
+  border: 1px solid #cde3d8;
+  padding: 20px;
+  border-radius: 21px;
+  box-shadow:
+    0 8px 25px #09422d12,
+    0 2px 4px #09422d0a;
+}
+.market .compose:focus-within {
+  outline: 2px solid #5fb898;
+}
+.market .capture,
+.market .tracker {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding-top: 12px;
+  border-top: 1px solid #e1eee8;
+}
+.market .capture button,
+.market .capture select {
+  color: #076249;
+  font-size: 14px;
+  padding: 8px;
+  border-radius: 10px;
+  background: #eff8f4;
+}
+.market .capture select {
+  margin-left: auto;
+}
+.market .capture canvas {
+  width: 100%;
+  outline: 1px dashed #529f80;
+  touch-action: none;
+  cursor: crosshair;
+}
+.market .capture img,
+.market .tracker img,
+.market .preview {
+  max-width: 100%;
+  max-height: 140px;
+  border-radius: 12px;
+}
+.market .tracker button[aria-pressed],
+.market .capture button[aria-pressed='true'] {
+  padding: 8px;
+  border-radius: 10px;
+  flex-direction: column;
+}
+.market :is(.tracker, .capture) button[aria-pressed='true'] {
+  background: #c0f2d9;
+  outline: 2px solid #077951;
+}
+.market .tracker :is(label, input) {
+  max-width: 100%;
+  min-width: 0;
+}
+.market .tracker input[type='checkbox'] {
+  width: 20px;
+  height: 20px;
+  accent-color: #077951;
+}
+.market .tracker {
+  background: #f5faf7;
+  padding: 16px;
+  border-radius: 16px;
+  overflow-wrap: anywhere;
+}
+.market .review textarea {
+  margin-top: 8px;
+  font-size: 16px;
+  resize: vertical;
+}
+.market .hero:has(canvas, .capture img) {
+  background-size: 42% auto;
+}
+.market textarea {
+  display: block;
+  resize: none;
+  width: 100%;
+  outline: none;
+  font-size: 18px;
+  color: var(--ink);
+}
+.market textarea::placeholder {
+  color: #788780;
+}
+.market .tools {
+  margin-top: 14px;
+}
+.market .go {
+  padding: 13px 20px;
+  background: var(--green);
+  color: white;
+  justify-content: center;
+  border-radius: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.market .tools .go {
+  margin-left: auto;
+}
+.market .location,
+.market .money,
+.market select {
+  font-size: 14px;
+  background: #f6f8f6;
+  font-weight: 550;
+  border: 1px solid #e6ece8;
+  border-radius: 11px;
+  padding: 10px 12px;
+  position: relative;
+}
+.market .location select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.market .money input {
+  width: 66px;
+  background: none;
+  outline: none;
+  appearance: textfield;
+}
+.market .money:focus-within,
+.market .location:focus-within {
+  outline: 2px solid var(--green);
+}
+.market input::-webkit-inner-spin-button {
+  appearance: none;
+}
+.market .sectionTitle {
+  margin: 34px 0 18px;
+}
+.market h2 {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}
+.market .sectionTitle button,
+.market a,
+.market .spread > button:not(.go),
+.market strong {
+  color: var(--green);
+  font-weight: 600;
+}
+.market .tiles,
+.market .ideas,
+.market .choices {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 14px;
+}
+.market .tiles button,
+.market .ideas button,
+.market .panel {
+  border: 1px solid var(--edge);
+  border-radius: 18px;
+  background: white;
+  box-shadow: 0 2px 4px #143a2e04;
+  padding: 20px 8px;
+  font-weight: 600;
+}
+.market .tiles span {
+  height: 54px;
+  width: 54px;
+  margin: 0 auto 10px;
+  border-radius: 18px;
+}
+.market .ideas {
+  grid-template-columns: repeat(3, 1fr);
+}
+.market .ideas button {
+  padding: 20px;
+  text-align: left;
+  gap: 13px;
+}
+.market .ideas svg {
+  color: var(--green);
+  flex-shrink: 0;
+}
+.market .ideas svg:last-child,
+.market footer a {
+  margin-left: auto;
+}
+.market button {
+  transition:
+    background 0.18s,
+    border-color 0.18s,
+    transform 0.18s;
+}
+.market button:hover {
+  color: var(--green);
+  border-color: #76c6ab;
+}
+.market .tiles button:hover,
+.market .ideas button:hover {
+  transform: translateY(-3px);
+}
+.market .go:hover {
+  color: white;
+  background: #005940;
+}
+.market button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.market footer {
+  padding: 32px 0;
+  color: #61736e;
+  font-size: 13px;
+}
+.market .workspace,
+.market .review {
+  max-width: 850px;
+  margin: 36px auto;
+}
+.market .workspace h1 {
+  font-size: 36px;
+}
+.market .panel {
+  padding: 26px;
+  font-weight: 400;
+  margin-top: 24px;
+  overflow-wrap: anywhere;
+}
+.market .wrap {
+  flex-wrap: wrap;
+}
+.market :is(.panel, .dialog) p,
+.market .dialog a {
+  display: block;
+  color: #50655e;
+  margin: 16px 0;
+}
+.market .panel .brief {
+  white-space: pre-wrap;
+  border-radius: 15px;
+  background: #eef8f2;
+  padding: 16px;
+  color: var(--ink);
+  font-size: 17px;
+}
+.market .panel form,
+.market .dialog select,
+.market .panel h3 {
+  margin: 16px 0;
+}
+.market .panel h3 {
+  font-weight: bold;
+}
+.market .veil {
+  position: fixed;
+  inset: 0;
+  background: #052e2866;
+  display: grid;
+  place-items: center;
+  z-index: 4;
+  padding: 16px;
+}
+.market .dialog {
+  width: min(520px, 94vw);
+  max-height: 90dvh;
+  overflow: auto;
+  background: white;
+  position: relative;
+  padding: 30px;
+  border-radius: 20px;
+}
+.market .dialog.auth {
+  padding: 0;
+  width: min(446px, 94vw);
+}
+.market .dialog h1 {
+  font-size: 26px;
+}
+.market .dialog .light {
+  margin: 10px 0;
+}
+.market .close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 32px;
+  height: 32px;
+  background: #f4f7f6;
+  border-radius: 50%;
+}
+.market .choices {
+  grid-template-columns: 1fr 1fr;
+  margin: 14px 0;
+  gap: 8px;
+}
+.market .choices > * {
+  text-align: left;
+  padding: 10px;
+  font-size: 14px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.market .choices input {
+  accent-color: var(--green);
+}
+.market .choices small {
+  color: #63736e;
+}
+.market .toast {
+  position: fixed;
+  bottom: 24px;
+  right: 4%;
+  z-index: 8;
+  background: var(--ink);
+  color: white;
+  max-width: min(440px, 92%);
+  padding: 16px 22px;
+  border-radius: 16px;
+  box-shadow: 0 5px 22px #152a2622;
+  text-align: left;
+}
+.market .toast.bad {
+  background: #943c31;
+}
+.market .toast:hover {
+  color: white;
+}
+@media (max-width: 1100px) {
+  .market .hero {
+    background-size: 46% auto;
+  }
+  .market .intro {
+    width: 61%;
+    padding: 34px 0 34px 3%;
+  }
+  .market .tools {
+    flex-wrap: wrap;
+  }
+  .market .tools :is(.location, .money, .go) {
+    padding: 10px;
+    gap: 5px;
+  }
+  .market .tiles {
+    grid-template-columns: repeat(4, 1fr);
+  }
+  .market .tiles button {
+    padding: 14px;
+  }
+  .market nav {
+    gap: 16px;
+  }
+}
+@media (max-width: 810px) {
+  .market .topbar {
+    height: auto;
+    flex-wrap: wrap;
+    padding-top: 13px;
+  }
+  .market nav {
+    order: 3;
+    width: 100%;
+    justify-content: space-around;
+    gap: 4px;
+    height: 46px;
+  }
+  .market nav button {
+    font-size: 13px;
+    gap: 4px;
+  }
+  .market .brand {
+    font-size: 24px;
+  }
+  .market .hero {
+    margin-top: 18px;
+    background-size: 260px auto;
+    background-position: right -52px top 0;
+    border-radius: 20px;
+  }
+  .market .intro {
+    width: 100%;
+    padding: 24px 16px 16px;
+  }
+  .market .intro h1 {
+    max-width: 55%;
+    font-size: clamp(35px, 8vw, 50px);
+  }
+  .market .intro p {
+    max-width: 54%;
+    font-size: 14px;
+  }
+  .market .compose {
+    padding: 13px;
+    margin-top: 16px;
+  }
+  .market textarea {
+    font-size: 16px;
+  }
+  .market .tiles,
+  .market .ideas {
+    gap: 8px;
+  }
+  .market .tiles button {
+    font-size: 12px;
+    padding: 12px 1px;
+    border-radius: 14px;
+  }
+  .market .tiles span {
+    width: 42px;
+    height: 42px;
+    border-radius: 14px;
+  }
+  .market .tiles svg {
+    width: 22px;
+  }
+  .market .ideas {
+    grid-template-columns: 1fr;
+  }
+  .market .sectionTitle {
+    margin: 22px 0 12px;
+  }
+  .market h2 {
+    font-size: 20px;
+  }
+  .market .panel {
+    padding: 16px;
+  }
+  .market .spread {
+    flex-wrap: wrap;
+  }
+  .market .location,
+  .market .money {
+    font-size: 13px;
+  }
+  .market .panel select {
+    max-width: 100%;
+  }
+}
+@media (max-width: 520px) {
+  .market .tools .go {
+    width: 100%;
+  }
+  .market .hero {
+    background-size: 55% auto;
+    background-position: right -25px top 36px;
+  }
+  .market .intro h1 {
+    font-size: 10vw;
+  }
+  .market .eyebrow {
+    font-size: 10px;
+  }
+  .market nav svg {
+    width: 15px;
+  }
+  .market .tools {
+    gap: 6px;
+  }
+  .market .money input {
+    width: 54px;
+  }
+  .market .tools .location {
+    max-width: 100%;
+    flex: 1;
+  }
+}

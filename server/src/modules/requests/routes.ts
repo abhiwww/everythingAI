@@ -138,7 +138,7 @@ router.post(
   requireRole('provider'),
   [
     param('id').isUUID(),
-    body('price').isFloat({ gt: 0, max: 10000000 }),
+    body('price').isInt({ gt: 0, max: 10000000 }),
     body('eta_minutes').optional().isInt({ min: 0 }),
     body('message').optional().isString().isLength({ max: 1000 }),
   ],
@@ -155,7 +155,7 @@ router.post(
       res.status(outcome.httpStatus).json({ error: outcome.code, message: outcome.message });
       return;
     }
-    res.status(201).json(outcome.data);
+    res.status(outcome.httpStatus).json(outcome.data);
   })
 );
 

@@ -30,7 +30,7 @@ export default function SignInScreen() {
       const res = await api.auth.login({ email, password });
       if (res.ok) {
         const data = await res.json();
-        signIn(data.token, data.user);
+        signIn(data.token, data.user, data.refreshToken);
       } else {
         const err = await res.json();
         setError(err.message || 'Login failed');
@@ -50,7 +50,7 @@ export default function SignInScreen() {
       const res = await api.auth.register({ email, password, role });
       if (res.ok) {
         const data = await res.json();
-        signIn(data.token, data.user);
+        signIn(data.token, data.user, data.refreshToken);
       } else {
         const err = await res.json();
         setError(err.message || 'Registration failed');
@@ -65,7 +65,8 @@ export default function SignInScreen() {
   return (
     <View style={styles.container}>
       <View style={styles.card}>
-        <Text style={styles.title}>Askora</Text>
+        <Text style={styles.title}>ShoporA</Text>
+        <Text style={styles.subtitle}>built by BuildorA</Text>
         <Text style={styles.subtitle}>
           Your needs. The right people. Starting with local services in Bengaluru.
         </Text>

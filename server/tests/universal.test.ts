@@ -77,7 +77,7 @@ describe('Request lifecycle', () => {
       .send({
         category_slug: 'house_cleaning',
         raw_text: '2 hours in Indiranagar, 2BHK deep clean',
-        attributes: { hours: 2, area: 'Indiranagar', scope: '2BHK deep clean' },
+        attributes: { hours: 2, area: 'Indiranagar', scope: '2BHK deep clean', address: '12 Test Road', budget_max: 1200, scheduled_for: '2099-01-01T12:00:00Z' },
       });
 
     expect(created.status).toBe(201);
@@ -105,7 +105,7 @@ describe('Request lifecycle', () => {
 
     expect(created.status).toBe(201);
     expect(created.body.request.status).toBe('collecting_details');
-    expect(created.body.missing.map((m: { key: string }) => m.key).sort()).toEqual(['hours', 'scope']);
+    expect(created.body.missing.map((m: { key: string }) => m.key).sort()).toEqual(['address', 'budget_max', 'hours', 'scheduled_for', 'scope']);
   });
 
   it('blocks sub-floor labour rates', async () => {
@@ -146,10 +146,10 @@ describe('Chat concierge', () => {
     const second = await request(app)
       .post(`/api/v1/conversations/${conversationId}/messages`)
       .set('Authorization', `Bearer ${token}`)
-      .send({ content: '2 hours in Indiranagar for a 2BHK deep clean' });
+      .send({ content: '2 hours in Indiranagar; scope: 2BHK deep clean; address: 12 Test Road; budget 1200; 2099-01-01 10:00' });
 
     expect(second.status).toBe(201);
-    expect(['needs_details', 'request_draft']).toContain(second.body.assistant.card?.type);
+    expect(second.body.assistant.card?.type).toBe('request_draft');
 
     if (second.body.assistant.card?.type === 'request_draft') {
       const confirm = await request(app)

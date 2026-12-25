@@ -63,6 +63,7 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
 
+      - run: npm run lint
       - run: npm run build
 
   migrations:
@@ -87,13 +88,12 @@ jobs:
         env:
           PGPASSWORD: everyday
         run: |
-          psql -h 127.0.0.1 -U everyday -d everyday_ai -v ON_ERROR_STOP=1 -f migrations/001_initial.sql
-          psql -h 127.0.0.1 -U everyday -d everyday_ai -v ON_ERROR_STOP=1 -f migrations/002_universal_platform.sql
-      - name: Re-apply 002 to prove idempotency
-        env:
-          PGPASSWORD: everyday
-        run: psql -h 127.0.0.1 -U everyday -d everyday_ai -v ON_ERROR_STOP=1 -f migrations/002_universal_platform.sql
-
+          for migration in migrations/*.sql; do
+            psql -h 127.0.0.1 -U everyday -d everyday_ai -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          for migration in migrations/00[2-5]_*.sql; do
+            psql -h 127.0.0.1 -U everyday -d everyday_ai -v ON_ERROR_STOP=1 -f "$migration"
+          done
       - uses: actions/setup-node@v4
         with:
           node-version: 24

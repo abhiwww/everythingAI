@@ -35,41 +35,286 @@ try {
   let baseUrl = process.env.TEST_DATABASE_URL;
   if (!baseUrl) {
     const { default: EmbeddedPostgres } = await import('embedded-postgres');
-    embedded = new EmbeddedPostgres({ databaseDir: path.join(testDir, 'data'), user: 'postgres', password: 'local-test-only', port: 55439, persistent: true, postgresFlags: ['-h', '127.0.0.1'], onLog: () => {}, onError: () => {} });
+    embedded = new EmbeddedPostgres({ databaseDir: path.join(testDir, 'data'), user: 'postgres', password: 'local-test-only', port: 55439, persistent: false, postgresFlags: ['-h', '127.0.0.1'], onLog: () => {}, onError: () => {} });
     await embedded.initialise(); await embedded.start();
     baseUrl = 'postgresql://postgres:local-test-only@127.0.0.1:55439/postgres';
   }
   admin = new pg.Client({ connectionString: baseUrl }); await admin.connect();
-  await admin.query(`CREATE DATABASE ${dbName}`);
+  await admin.query(`CREATE DATABASE ${dbName} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`);
   const url = new URL(baseUrl); url.pathname = `/${dbName}`;
   process.env.DATABASE_URL = url.toString();
   process.env.NODE_ENV = 'test'; process.env.DEMO_MODE = 'true'; process.env.LOG_LEVEL = 'silent';
   process.env.JWT_ACCESS_SECRET = 'integration-test-secret-with-more-than-32-characters';
   pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-  await test('fresh migrations and repeatable integrity migration', async () => {
-    for (const name of ['001_initial.sql','002_universal_platform.sql','003_booking_integrity.sql']) await pool.query(await readFile(path.join(root,'migrations',name),'utf8'));
+  await test('migration runner applies every migration once and replays safely', async () => {
+    const run = () => childProcess.spawnSync(process.execPath, ['scripts/migrate.mjs'], {
+      cwd: serverRoot, env: process.env, encoding: 'utf8', windowsHide: true,
+    });
+    const first = run();
+    assert.equal(first.status, 0, first.stderr || first.stdout);
+    assert.match(first.stdout, /Migrations complete: 6 applied/);
+    const second = run();
+    assert.equal(second.status, 0, second.stderr || second.stdout);
+    assert.match(second.stdout, /Migrations up to date/);
     await pool.query(await readFile(path.join(root,'migrations/003_booking_integrity.sql'),'utf8'));
+    for (const name of ['005_chat_integrity.sql','006_production_market_auth.sql']) {
+      await pool.query(await readFile(path.join(root,'migrations',name),'utf8'));
+    }
   });
-  const { CATEGORIES } = require('../dist/domain/taxonomy.js');
-  for (const c of CATEGORIES) await pool.query(`INSERT INTO categories (slug,name,vertical,fulfillment,pricing,compliance) VALUES ($1,$2,$3,$4,$5,$6)`, [c.slug,c.name,c.vertical,c.fulfillment,c.pricing,c.compliance]);
+  await test('005 repairs individual missing constraints on upgrade and replays', async () => {
+    const sql = await readFile(path.join(root,'migrations/005_chat_integrity.sql'),'utf8');
+    for (const [table, name] of [['request_offers','offers_positive_eta'],['request_offers','offers_positive_price'],['orders','orders_valid_slot']]) {
+      await pool.query(`ALTER TABLE ${table} DROP CONSTRAINT ${name}`);
+      await pool.query(sql);
+      assert.equal((await pool.query('SELECT FROM pg_constraint WHERE conname=$1',[name])).rowCount,1);
+    }
+  });
+  await test('real category and disabled demo seeds replay safely', async () => {
+    for (const file of ['seed-categories.ts','seed-demo.ts']) {
+      for (let i=0;i<2;i++) {
+        const seed=childProcess.spawnSync(process.execPath,['--import','tsx','scripts/'+file],
+          {cwd:serverRoot, windowsHide:true, encoding:'utf8',timeout:30000});
+        assert.equal(seed.status,0, file + ' failed: ' + seed.stderr.slice(-350));
+      }
+    }
+    assert.equal((await pool.query("SELECT FROM users WHERE NOT is_active")).rowCount,4);
+    assert.equal((await pool.query("SELECT FROM provider_profiles")).rowCount,3);
+    assert.equal((await pool.query("SELECT FROM addresses")).rowCount,1);
+    assert.equal((await pool.query("SELECT FROM categories WHERE slug='house_cleaning'")).rowCount,1);
+  });
   const app = require('../dist/index.js').default;
   closeDatabase = require('../dist/db/index.js').closeDatabase;
+  // Model separate clients behind a loopback proxy to exercise real rate limits.
+  app.set('trust proxy', 'loopback');
+  const clients = new Map();
   const api = supertest(app);
   const send = (method, route, token, body) => {
-    const req = api[method](`/api/v1${route}`).set('Authorization', `Bearer ${token}`);
+    if (!clients.has(token)) clients.set(token, '192.0.2.' + (clients.size + 1));
+    const req = api[method](`/api/v1${route}`).set('Authorization', `Bearer ${token}`).set('X-Forwarded-For', clients.get(token));
     return body === undefined ? req : req.send(body);
   };
+  let anonCounter = 0;
+  const anon = (method, route, body) => {
+    const req = api[method](`/api/v1${route}`).set('X-Forwarded-For', `198.51.100.${++anonCounter}`);
+    return body === undefined ? req : req.send(body);
+  };
+  await test('readiness requires the seeded catalogue while liveness stays available', async()=>{
+    await api.get('/health').expect(200);
+    await pool.query("UPDATE categories SET slug='test_unavailable' WHERE slug='house_cleaning'");
+    await api.get('/live').expect(200);
+    await api.get('/health').expect(503);
+    await pool.query("UPDATE categories SET slug='house_cleaning' WHERE slug='test_unavailable'");
+    await api.get('/health').expect(200);
+  });
   async function user(name, role) {
-    const r = await api.post('/api/v1/auth/register').send({ email: `${name}@example.com`, password: 'TestPassword123!', role });
-    assert.equal(r.status, 201, JSON.stringify(r.body)); return { ...r.body.user, token: r.body.token };
+    const r = await anon('post','/auth/register',{ email: `${name}@example.com`, password: 'TestPassword123!', role });
+    assert.equal(r.status, 201, JSON.stringify(r.body)); return { ...r.body.user, token: r.body.token, refreshToken: r.body.refreshToken };
   }
+  await test('session revocation and fresh sign-in',async()=>{
+    const account = await user('session','customer');
+    await send('post','/auth/logout',account.token,{ refreshToken: account.refreshToken }).expect(200);
+    await send('get','/auth/me',account.token).expect(401);
+    await anon('post','/auth/refresh',{ refreshToken: account.refreshToken }).expect(401);
+    const login=await anon('post','/auth/login',{ email: account.email, password: 'TestPassword123!' }).expect(200);
+    await send('get','/auth/me',login.body.token).expect(200);
+  });
+  await test('refresh tokens rotate and replay revokes the whole family', async () => {
+    const email = 'rotate@example.com';
+    const reg = await anon('post','/auth/register',{ email, password: 'TestPassword123!', role: 'customer' }).expect(201);
+    assert.ok(reg.body.refreshToken && reg.body.expiresIn > 0);
+    const hash = (await pool.query('SELECT password_hash FROM users WHERE email=$1',[email])).rows[0].password_hash;
+    assert.ok(hash.startsWith('$argon2id$'), 'new passwords use Argon2id');
+    const rotated = await anon('post','/auth/refresh',{ refreshToken: reg.body.refreshToken }).expect(200);
+    assert.notEqual(rotated.body.refreshToken, reg.body.refreshToken);
+    assert.notEqual(rotated.body.token, reg.body.token);
+    await anon('post','/auth/refresh',{ refreshToken: reg.body.refreshToken }).expect(401);
+    await anon('post','/auth/refresh',{ refreshToken: rotated.body.refreshToken }).expect(401);
+    await anon('post','/auth/login',{ email, password: 'TestPassword123!' }).expect(200);
+  });
+  await test('legacy bcrypt hashes upgrade to Argon2id on login', async () => {
+    const bcrypt = require('bcryptjs');
+    const id = randomUUID(); const email = 'legacy@example.com';
+    await pool.query('INSERT INTO users (id, email, password_hash, role, is_active) VALUES ($1,$2,$3,$4,true)',
+      [id, email, await bcrypt.hash('LegacyPass123!', 10), 'customer']);
+    await anon('post','/auth/login',{ email, password: 'LegacyPass123!' }).expect(200);
+    const hash = (await pool.query('SELECT password_hash FROM users WHERE id=$1',[id])).rows[0].password_hash;
+    assert.ok(hash.startsWith('$argon2id$'));
+  });
+  await test('repeated login failures lock the account', async () => {
+    const email = 'locked@example.com';
+    await anon('post','/auth/register',{ email, password: 'CorrectPass123!' }).expect(201);
+    for (let i = 0; i < 5; i++) await anon('post','/auth/login',{ email, password: 'WrongPass123!' }).expect(401);
+    const locked = await anon('post','/auth/login',{ email, password: 'CorrectPass123!' }).expect(429);
+    assert.ok(locked.headers['retry-after']);
+    await pool.query("UPDATE users SET locked_until = now() - interval '1 minute' WHERE email = $1",[email]);
+    await anon('post','/auth/login',{ email, password: 'CorrectPass123!' }).expect(200);
+  });
+  await test('password change revokes old sessions and refresh tokens', async () => {
+    const email = 'change@example.com';
+    const reg = await anon('post','/auth/register',{ email, password: 'FirstPass123!' }).expect(201);
+    await send('post','/auth/change-password', reg.body.token, { currentPassword: 'Wrong', newPassword: 'SecondPass123!' }).expect(401);
+    const changed = await send('post','/auth/change-password', reg.body.token, { currentPassword: 'FirstPass123!', newPassword: 'SecondPass123!' }).expect(200);
+    assert.ok(changed.body.token && changed.body.refreshToken);
+    await send('get','/auth/me', reg.body.token).expect(401);
+    await anon('post','/auth/refresh',{ refreshToken: reg.body.refreshToken }).expect(401);
+    await anon('post','/auth/login',{ email, password: 'FirstPass123!' }).expect(401);
+    await anon('post','/auth/login',{ email, password: 'SecondPass123!' }).expect(200);
+    await send('get','/auth/me', changed.body.token).expect(200);
+  });
+  await test('phone OTP registration and sign-in', async () => {
+    const phone = '9876501234';
+    const sent = await anon('post','/auth/otp/request',{ phone }).expect(200);
+    assert.equal(sent.body.sent, true);
+    assert.match(sent.body.devCode, /^\d{6}$/);
+    const stored = (await pool.query('SELECT code_hash FROM phone_verifications WHERE phone=$1',['+91'+phone])).rows;
+    assert.equal(stored.length, 1);
+    assert.notEqual(stored[0].code_hash, sent.body.devCode);
+    const wrong = sent.body.devCode === '000000' ? '111111' : '000000';
+    await anon('post','/auth/otp/verify',{ phone, code: wrong }).expect(401);
+    const first = await anon('post','/auth/otp/verify',{ phone, code: sent.body.devCode, role: 'provider' }).expect(200);
+    assert.equal(first.body.user.phone, '+91'+phone);
+    assert.equal(first.body.user.role, 'provider');
+    assert.equal(first.body.user.email, null);
+    const me = await send('get','/auth/me', first.body.token).expect(200);
+    assert.equal(me.body.user.phone_verified, true);
+    const secondSent = await anon('post','/auth/otp/request',{ phone }).expect(200);
+    const second = await anon('post','/auth/otp/verify',{ phone, code: secondSent.body.devCode }).expect(200);
+    assert.equal(second.body.user.id, first.body.user.id);
+  });
   const customer = await user('customer','customer'); const outsider = await user('outsider','customer');
   const provider = await user('provider','provider'); const otherProvider = await user('provider2','provider');
   const staff = await user('staff','customer'); await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [staff.id]);
+  const farWorker = await user('farworker','provider');
+  await test('marketplace profile review and simultaneous worker claims', async()=>{
+    for(const u of [provider,otherProvider,farWorker]){
+      const area = u === farWorker ? 'Kolar' : 'Indiranagar';
+      await send('post','/market/apply',u.token,{name:'Shop',area,skills:['quick_commerce']}).expect(200);
+      await send('post','/market/simulate',u.token,{}).expect(404);
+      const {revision}=(await send('get','/market',u.token)).body.self;
+      await send('post','/market/verify',u.token,{id:u.id,revision}).expect(403);
+      await send('post','/market/verify',staff.token,{id:u.id,revision}).expect(200);
+    }
+    const reviewed = (await pool.query('SELECT revision FROM market_workers WHERE id=$1',[provider.id])).rows[0].revision;
+    await send('post','/market/verify',staff.token,{id:provider.id,revision:reviewed}).expect(409);
+    assert.equal((await pool.query('SELECT count(*)::int n FROM market_worker_reviews WHERE worker_id=$1',[provider.id])).rows[0].n,1);
+    assert.equal((await pool.query("SELECT count(*)::int n FROM market_audit_events WHERE action='worker.verified' AND subject_id=$1",[farWorker.id])).rows[0].n,1);
+
+    const job=await send('post','/market/jobs',customer.token,{
+      text:'Two bottles of juice',area:'Indiranagar',category:'quick_commerce',
+      list:['2 juice bottles'],photo:'data:image/jpeg;base64,/9j/2Q==',
+    }).expect(201);
+    const jobId=job.body.id;
+    assert.equal((await pool.query("SELECT count(*)::int n FROM market_job_media WHERE job_id=$1 AND kind='photo'",[jobId])).rows[0].n,1);
+    assert.equal((await pool.query("SELECT details ? 'photo' AS has_photo FROM market_jobs WHERE id=$1",[jobId])).rows[0].has_photo,false);
+    assert.equal((await send('get','/market',farWorker.token)).body.feed.some(j=>j.id===jobId),false);
+    await send('get','/market/photos/'+jobId,otherProvider.token).expect(404);
+    const path='/market/jobs/'+jobId;
+    const claims=await Promise.all([provider,otherProvider].map(u=>send('post',path,u.token,{type:'accept'})));
+    assert.deepEqual(claims.map(c=>c.status).sort(),[200,409]);
+    const winner = claims[0].status === 200 ? provider : otherProvider;
+    const photos = await send('get','/market/photos/'+jobId,winner.token).expect(200);
+    assert.equal(photos.body.photo,'data:image/jpeg;base64,/9j/2Q==');
+    await send('post',path,winner.token,{type:'sample',image:'data:image/jpeg;base64,/9j/3Q=='}).expect(200);
+    assert.equal((await pool.query("SELECT count(*)::int n FROM market_job_media WHERE job_id=$1 AND kind='sample'",[jobId])).rows[0].n,1);
+    assert.equal((await send('get','/market/photos/'+jobId,customer.token)).body.samples.length,1);
+    await send('post',path,winner.token,{type:'quote',amount:120}).expect(200);
+    const offer=(await send('get','/market',customer.token)).body.feed.find(j=>j.id===jobId).offer;
+    await send('post',path,customer.token,{type:'agree',revision:offer.revision}).expect(200);
+    assert.equal((await pool.query('SELECT agreed_amount FROM market_jobs WHERE id=$1',[jobId])).rows[0].agreed_amount,120);
+    const pin = { lat: 12.97, lng: 77.64 };
+    await send('post','/market/gps',winner.token,{jobId,fix:pin}).expect(200);
+    assert.deepEqual((await send('get','/market',customer.token)).body.feed.find(j=>j.id===jobId).partnerGps,pin);
+    await send('post',path,customer.token,{type:'done'}).expect(200);
+    assert.equal((await pool.query('SELECT count(*)::int n FROM market_job_media WHERE job_id=$1',[jobId])).rows[0].n,0);
+    const doneFeed=(await send('get','/market',customer.token)).body.feed.find(j=>j.id===jobId);
+    assert.equal(doneFeed.state,'done');
+    assert.equal(doneFeed.partnerGps,undefined);
+    assert.ok((await pool.query("SELECT count(*)::int n FROM market_audit_events WHERE subject_id=$1 AND action IN ('job.accept','job.sample','job.quote','job.agree','job.done')",[jobId])).rows[0].n >= 5);
+    await send('post',path,customer.token,{type:'pay'}).expect(409);
+    await send('post','/market/gps',winner.token,{jobId,fix:pin}).expect(403);
+  });
+  await test('market feed pagination and viewer scoping', async () => {
+    const j1 = await send('post','/market/jobs',customer.token,{text:'Need two hours cleaning',area:'Indiranagar',category:'house_cleaning'}).expect(201);
+    const j2 = await send('post','/market/jobs',customer.token,{text:'Need one milk packet',area:'Indiranagar',category:'quick_commerce'}).expect(201);
+    const j3 = await send('post','/market/jobs',customer.token,{text:'Another cleaning job today',area:'Indiranagar',category:'house_cleaning'}).expect(201);
+    const seen=[]; let cursor=null;
+    for(let i=0;i<10;i++){
+      const res = await send('get','/market?limit=1'+(cursor?'&cursor='+encodeURIComponent(cursor):''),customer.token).expect(200);
+      assert.equal(res.body.feed.length,1);
+      seen.push(res.body.feed[0].id);
+      cursor=res.body.nextCursor;
+      if(!cursor) break;
+    }
+    assert.equal(new Set(seen).size, seen.length);
+    assert.deepEqual(seen.slice(0,3), [j3.body.id, j2.body.id, j1.body.id]);
+    const workerFeed = (await send('get','/market',provider.token).expect(200)).body.feed;
+    assert.ok(workerFeed.some(j=>j.id===j2.body.id));
+    assert.ok(workerFeed.every(j=>j.category !== 'house_cleaning' || j.worker === provider.id || j.customer === provider.id));
+    await send('get','/market?cursor=bad',customer.token).expect(400);
+  });
   for (const u of [provider, otherProvider]) {
     const r = await send('post','/providers/onboard',u.token,{ display_name: u === provider ? 'Reliable Cleaner' : 'Second Cleaner', service_areas: ['Indiranagar'] });
     assert.equal(r.status,201,JSON.stringify(r.body)); u.profile = r.body.provider.id;
   }
+  const newChat = async () => '/conversations/' + (await send('post','/conversations',customer.token,{}).expect(201)).body.conversation.id + '/messages';
+  await test('private, ordered chat reload and concurrent idempotent approval',async()=>{
+    const route=await newChat();
+    const say=(content,extra={})=>send('post',route,customer.token,{content,...extra});
+    await say('I need a cleaner for 2 hours').expect(201);
+    await send('get',route,outsider.token).expect(404);
+    await send('post',route,outsider.token,{content:'yes'}).expect(404);
+    await send('post',route,provider.token,{content:'yes'}).expect(403);
+    await say('Indiranagar').expect(201);
+    const partial=(await say('Scope: two bedrooms').expect(201)).body.assistant.card;
+    assert.equal(partial.type,'needs_details');
+    assert.ok(partial.request_id);
+    await send('post','/requests/'+partial.request_id+'/confirm',customer.token,{}).expect(400);
+    await say('Address: 12 Test Street').expect(201);
+    await say('Budget 1200').expect(201);
+    const finalTurn=await say('2099-01-01 11:30');
+    assert.equal(finalTurn.status,201,finalTurn.body.message);
+    const draft=finalTurn.body.assistant;
+    assert.equal(draft.card.type,'request_draft');
+    assert.equal(draft.card.request_id,partial.request_id);
+    assert.equal(draft.card.attributes.scheduled_for,'2099-01-01T11:30:00+05:30');
+    await say('yes',{request_id:randomUUID()}).expect(409);
+    const body={request_id:partial.request_id,draft_version:draft.card.draft_version,client_key:randomUUID()};
+    const [a,b]=await Promise.all([say('yes',body).expect(201),say('yes',body).expect(201)]);
+    assert.deepEqual(a.body,b.body);
+    assert.equal(a.body.assistant.card.type,'request_sent');
+    await say('cancel',body).expect(409);
+    const history=(await send('get',route,customer.token).expect(200)).body.messages;
+    assert.equal(history.length,14);
+    assert.ok(history.every((m,i)=>m.role===(i%2?'assistant':'customer')));
+    assert.deepEqual(history.at(-3).metadata,draft);
+    assert.deepEqual(history.at(-1).metadata,a.body.assistant);
+    assert.equal((await pool.query('SELECT FROM requests WHERE conversation_id=$1',[route.split('/')[2]])).rowCount,1);
+  });
+  await test('assistant failure rolls back messages, pending state and new draft',async()=>{
+    const route=await newChat();
+    await pool.query("ALTER TABLE messages ADD CONSTRAINT fail_fixture CHECK (role <> 'assistant') NOT VALID");
+    await send('post',route,customer.token,{content:'2 hours house cleaning in Indiranagar'}).expect(500);
+    await pool.query('ALTER TABLE messages DROP CONSTRAINT fail_fixture');
+    assert.equal((await send('get',route,customer.token)).body.messages.length,0);
+    const id=route.split('/')[2];
+    assert.equal((await pool.query('SELECT FROM requests WHERE conversation_id=$1',[id])).rowCount,0);
+    assert.deepEqual((await pool.query('SELECT workflow_context FROM conversations WHERE id=$1',[id])).rows[0].workflow_context,{});
+  });
+  await test('invalid service details rejected before confirmation', async()=>{
+    for(const bad of [{address:'abc'},{budget_max:-1},{budget_max:true},{scheduled_for:'tomorrow'},{scheduled_for:'2001-01-01T10:00:00Z'},{scheduled_for:'2099-02-31T10:00:00Z'},{area:'Outside city'},{hours:13}]){
+      await send('post','/requests',customer.token,{category_slug:'house_cleaning',attributes:bad}).expect(400);
+    }
+  });
+  await test('incident and ticket are atomic',async()=>{
+    const ticket={type:'incident',description:'Fixture incident'};
+    await pool.query("ALTER TABLE incidents ADD CONSTRAINT test_fail CHECK (false) NOT VALID");
+    await send('post','/support/tickets',customer.token,ticket).expect(500);
+    await pool.query('ALTER TABLE incidents DROP CONSTRAINT test_fail');
+    assert.equal((await pool.query('SELECT FROM support_tickets')).rowCount,0);
+    await send('post','/support/tickets',customer.token,ticket).expect(201);
+    assert.equal((await pool.query('SELECT FROM support_tickets t JOIN incidents i ON i.ticket_id=t.id')).rowCount,1);
+    assert.deepEqual((await send('get','/support/tickets',outsider.token)).body.tickets,[]);
+  });
   let sequence = 0;
   async function draft(overrides = {}) {
     const attrs = { scope:'Two bedrooms', area:'Indiranagar', address:'123 Test Street, Bengaluru', hours:2, budget_max:1200, scheduled_for: new Date(Date.now()+(++sequence)*86400000).toISOString(), ...overrides };
@@ -80,6 +325,14 @@ try {
   const offer = (r,u=provider) => send('post',`/requests/${r.id}/offers`,u.token,{price:800,message:'Supplies included'});
   const accept = (r,o,u=customer,body={confirmation:true}) => send('post',`/requests/${r.id}/offers/${o.id}/accept`,u.token,body);
   async function offered(overrides={}) { const r=await draft(overrides); const c=await confirm(r); assert.equal(c.status,200,JSON.stringify(c.body)); const o=await offer(r); assert.equal(o.status,201,JSON.stringify(o.body)); return [r,o.body.offer]; }
+  await test('provider review requires admin and rolls back with its audit trail',async()=>{
+    const route='/admin/providers/'+provider.profile+'/verify';
+    await send('post',route,customer.token,{decision:'approved'}).expect(403);
+    await pool.query("ALTER TABLE admin_audit_events ADD CONSTRAINT fail_review CHECK (false) NOT VALID");
+    await send('post',route,staff.token,{decision:'approved'}).expect(500);
+    await pool.query('ALTER TABLE admin_audit_events DROP CONSTRAINT fail_review');
+    assert.equal((await pool.query('SELECT verification_status FROM provider_profiles WHERE id=$1',[provider.profile])).rows[0].verification_status,'pending');
+  });
   await test('unverified providers cannot offer and see no requests', async()=>{
     const r=await draft(); assert.equal((await confirm(r)).status,200);
     assert.equal((await offer(r)).status,403);
@@ -111,6 +364,22 @@ try {
     for(const status of ['in_progress','completed']) assert.equal((await send('post',`/orders/${order.id}/status`,provider.token,{status})).status,200);
     assert.equal((await send('get',`/requests/${r.id}`,customer.token)).body.request.status,'completed');
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM order_events WHERE order_id=$1',[order.id])).rows[0].n,3);
+  });
+  await test('provider loses address access on completion and suspended provider cannot start',async()=>{
+    const [r,o]=await offered();
+    const order=(await accept(r,o)).body.order;
+    const path='/orders/'+order.id;
+    assert.ok((await send('get',path,provider.token)).body.order.attributes.address);
+    await pool.query("UPDATE provider_profiles SET verification_status='suspended' WHERE id=$1",[provider.profile]);
+    await send('post',path+'/status',provider.token,{status:'in_progress'}).expect(403);
+    await pool.query("UPDATE provider_profiles SET verification_status='verified' WHERE id=$1",[provider.profile]);
+    await send('post',path+'/status',provider.token,{status:'in_progress'}).expect(200);
+    const done=await send('post',path+'/status',provider.token,{status:'completed'}).expect(200);
+    assert.ok(!done.body.order.attributes.address);
+    assert.ok(!(await send('get',path,provider.token)).body.order.attributes.address);
+    assert.ok(!(await send('get','/orders',provider.token)).body.orders.find(x=>x.id===order.id).attributes.address);
+    assert.ok((await send('get',path,customer.token)).body.order.attributes.address);
+    assert.ok((await send('get','/admin/requests',staff.token)).body.requests.some(x=>x.order_id===order.id && x.order_status==='completed'));
   });
   await test('parallel acceptance of the same offer is idempotent', async()=>{
     const [r,o]=await offered(); const responses=await Promise.all([accept(r,o),accept(r,o)]);
@@ -163,7 +432,9 @@ try {
   if (process.env.BROWSER_TEST === 'true') {
     const { runBrowserJourney } = await import('./test-browser.mjs');
     await test('two-browser customer and provider journey',async()=>{
-      await runBrowserJourney({ app, root, customer, provider, pool });
+      const candidate = await user('candidate','provider');
+      await send('post','/providers/onboard',candidate.token,{display_name:'Review Fixture', service_areas:['Indiranagar']}).expect(201);
+      await runBrowserJourney({ app, root, customer, provider, staff });
     });
   }
   console.log(`VERIFIED: ${count} real PostgreSQL integration scenarios passed.`);

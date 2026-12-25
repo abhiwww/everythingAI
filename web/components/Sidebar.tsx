@@ -22,7 +22,8 @@ export function Sidebar({ user, onLogout }: { user: any; onLogout: () => void })
   const [collapsed, setCollapsed] = useState(true);
 
   const items: NavItem[] = [
-    { label: 'Chat', href: '/', icon: MessageSquare },
+    { label: 'Marketplace', href: '/', icon: Building2 },
+    { label: 'Chat', href: '/chat', icon: MessageSquare },
     { label: user?.role === 'provider' ? 'Provider workspace' : 'My Bookings', href: user?.role === 'provider' ? '/providers/requests' : '/bookings', icon: Calendar },
     { label: 'Support', href: '/support', icon: Mail },
   ];
@@ -41,7 +42,9 @@ export function Sidebar({ user, onLogout }: { user: any; onLogout: () => void })
       aria-label="Main navigation"
     >
       <div className="flex h-16 items-center justify-between border-b border-slate-200 px-4">
-        <span className="font-bold text-slate-900">Askora</span>
+        <span className="font-bold text-slate-900">ShoporA
+          <small className="block text-xs font-medium text-emerald-800">built by BuildorA</small>
+        </span>
         <button
           type="button"
           onClick={() => setCollapsed(!collapsed)}

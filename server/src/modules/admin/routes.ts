@@ -3,6 +3,7 @@ import { body, param } from 'express-validator';
 import { authenticate, requireRole } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validation.js';
 import { asyncHandler } from '../../middleware/error.js';
+import { transaction, WorkflowError } from '../../db/transaction.js';
 import { db } from '../../db/index.js';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -18,7 +19,7 @@ router.get(
       `SELECT p.id, p.user_id, p.display_name, p.categories, p.service_areas,
               p.verification_status, p.verification_reason, p.rating_label, p.created_at
        FROM provider_profiles p
-       ORDER BY p.created_at DESC`
+       ORDER BY p.created_at DESC LIMIT 100`
     );
     res.json({ providers: result.rows });
   })
@@ -39,25 +40,23 @@ router.post(
     const { decision, reason } = req.body;
     const status = decision === 'approved' ? 'verified' : 'rejected';
 
-    const result = await db().query(
-      `UPDATE provider_profiles
-       SET verification_status = $1, verification_reason = $2, documents_verified_at = now(), updated_at = now()
-       WHERE id = $3
-       RETURNING id, verification_status`,
-      [status, reason ?? null, req.params.id]
-    );
-    if (result.rows.length === 0) {
-      res.status(404).json({ error: 'not_found', message: 'Provider not found' });
-      return;
-    }
-
-    await db().query(
-      `INSERT INTO admin_audit_events (actor_id, action, target_type, target_id, metadata)
-       VALUES ($1,'provider_verify','provider',$2,$3)`,
-      [req.user!.id, req.params.id, JSON.stringify({ decision, reason, by: req.user!.id })]
-    );
-
-    res.json({ provider: result.rows[0], message: `Provider ${decision}` });
+    const provider = await transaction(async c => {
+      const result = await c.query(
+        `UPDATE provider_profiles
+         SET verification_status = $1, verification_reason = $2, updated_at = now()
+         WHERE id = $3 AND user_id <> $4 AND verification_status IN ('pending','under_review')
+         RETURNING id, verification_status`,
+        [status, reason ?? null, req.params.id, req.user!.id]
+      );
+      if (!result.rows.length) throw new WorkflowError(409, 'Profile unavailable or already reviewed. Refresh the queue.');
+      await c.query(
+        `INSERT INTO admin_audit_events (actor_id, action, target_type, target_id, metadata)
+         VALUES ($1,'provider_verify','provider',$2,$3)`,
+        [req.user!.id, req.params.id, JSON.stringify({ decision, reason, by: req.user!.id })]
+      );
+      return result.rows[0];
+    });
+    res.json({ provider, message: `Provider ${decision}` });
   })
 );
 
@@ -68,12 +67,12 @@ router.get(
   requireRole('admin', 'support'),
   asyncHandler(async (_req, res) => {
     const result = await db().query(
-      `SELECT b.id, b.status, b.scheduled_at, b.total, b.created_at,
-              u.email AS customer_email, p.display_name AS provider_name
-       FROM bookings b
-       JOIN users u ON b.customer_id = u.id
-       LEFT JOIN provider_profiles p ON b.provider_id = p.id
-       ORDER BY b.created_at DESC LIMIT 100`
+      `SELECT r.id, r.status, r.attributes->>'scheduled_for' AS scheduled_at, o.total, r.created_at,
+              u.email AS customer_email, p.display_name AS provider_name, o.id AS order_id, o.status AS order_status
+       FROM requests r JOIN users u ON r.customer_id = u.id
+       LEFT JOIN orders o ON o.request_id = r.id
+       LEFT JOIN provider_profiles p ON o.provider_id = p.id
+       ORDER BY r.updated_at DESC, r.id LIMIT 100`
     );
     res.json({ requests: result.rows });
   })

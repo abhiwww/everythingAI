@@ -23,6 +23,7 @@ export function Chat() {
 
   const loadMessages = useCallback(async (id: string) => {
     const res = await api.conversations.messages(id);
+    if (!res.ok) throw new Error('Could not load history');
     if (res.ok) {
       const data = await res.json();
       setMessages(data.messages || []);
@@ -30,14 +31,14 @@ export function Chat() {
   }, []);
 
   const loadOrCreateConversation = useCallback(async () => {
-    setLoadError(null);
     try {
       const list = await api.conversations.list();
+      if (!list.ok) throw new Error('Could not load conversations');
       if (list.ok) {
         const data = await list.json();
         if (data.conversations && data.conversations.length > 0) {
-          setConversationId(data.conversations[0].id);
           await loadMessages(data.conversations[0].id);
+          setConversationId(data.conversations[0].id);
           return;
         }
       }
@@ -54,7 +55,9 @@ export function Chat() {
   }, [loadMessages]);
 
   useEffect(() => {
-    loadOrCreateConversation();
+    // Cancel the first Strict Mode mount before it can create a second conversation.
+    const timer = window.setTimeout(loadOrCreateConversation, 0);
+    return () => window.clearTimeout(timer);
   }, [loadOrCreateConversation]);
 
   const handleSuggest = (text: string) => {
@@ -62,62 +65,44 @@ export function Chat() {
     inputRef.current?.focus();
   };
 
-  const handleSend = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const text = input.trim();
-    if (!text || !conversationId || sending) return;
-    setInput('');
-    setSending(true);
-
-    setMessages((prev) => [
-      ...prev,
-      { role: 'customer', content: text, created_at: new Date().toISOString() },
-    ]);
-
-    try {
-      const res = await api.conversations.send(conversationId, { content: text });
-      if (res.ok) {
-        const data = await res.json();
-        const assistant = data.assistant || { reply: '', demo_mode: false };
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: assistant.reply ?? '',
-            created_at: new Date().toISOString(),
-            metadata: assistant,
-          },
-        ]);
-      } else {
-        let detail = 'Please try again.';
-        try {
-          const err = await res.json();
-          if (err?.message) detail = err.message;
-        } catch {}
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: `Sorry, I couldn't complete that request. ${detail}`,
-            created_at: new Date().toISOString(),
-            metadata: { warning: 'Request failed' },
-          },
-        ]);
-      }
-    } catch {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content:
-            'Sorry, I could not reach the service. Check your connection and that the API is running.',
-          created_at: new Date().toISOString(),
-        },
-      ]);
-    } finally {
-      setSending(false);
-      inputRef.current?.focus();
+  const retry = useRef<{ payload: string; key: string } | null>(null);
+  const inFlight = useRef(false);
+  const send = async (text: string, card?: { request_id: string; draft_version: string }) => {
+    if (!text || !conversationId || inFlight.current) return;
+    const body = { content: text, request_id: card?.request_id, draft_version: card?.draft_version };
+    const payload = JSON.stringify(body);
+    if (retry.current?.payload !== payload) {
+      retry.current = { payload, key: crypto.getRandomValues(new Uint32Array(4)).join('-') };
     }
+    inFlight.current = true;
+    setSending(true);
+    try {
+      const response = await api.conversations.send(conversationId, { ...body, client_key: retry.current.key });
+      const data = await response.json();
+      if (!response.ok) {
+        setSendError(data.message || 'Check the request and try again.');
+        return;
+      }
+      retry.current = null;
+      if (!card) setInput('');
+      setSendError('');
+      const now = new Date().toISOString();
+      setMessages(prev => [...prev,
+        { id: data.customerMessageId, role: 'customer', content: text, created_at: now },
+        { id: data.customerMessageId + '-reply', role: 'assistant', content: data.assistant.reply,
+          created_at: now, metadata: data.assistant },
+      ]);
+    } catch {
+      setSendError('Connection lost. Send again to retry, or reload to check your history.');
+    } finally {
+      inFlight.current = false;
+      setSending(false);
+    }
+  };
+  const [sendError, setSendError] = useState('');
+  const handleSend = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    void send(input.trim());
   };
 
   if (!conversationId) {
@@ -127,7 +112,7 @@ export function Chat() {
           <div className="flex max-w-md flex-col items-center gap-3 text-center">
             <AlertCircle className="h-8 w-8 text-rose-500" aria-hidden />
             <p className="text-sm text-slate-700">{loadError}</p>
-            <button type="button" className="btn-secondary" onClick={() => loadOrCreateConversation()}>
+            <button type="button" className="btn-secondary" onClick={() => { setLoadError(null); void loadOrCreateConversation(); }}>
               Try again
             </button>
           </div>
@@ -163,16 +148,14 @@ export function Chat() {
           <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 bg-white p-5 text-sm text-slate-700">
             <p className="font-semibold text-slate-900">How can I help today?</p>
             <p className="mt-1 text-slate-600">
-              Ask for help in plain language. I can suggest supported local services (cleaning,
-              drivers, gardening/general household help) and guide you through a booking request —
-              but I will always ask for your explicit confirmation before any booking request is
-              sent.
+              Request home cleaning in Bengaluru. Tell me the area, hours and what to clean.
+              Share the private address separately with “Address:”. Other services are previews.
             </p>
             <div className="mt-3 flex flex-wrap gap-2">
               {[
                 'I need my bathroom cleaned today',
-                'Find a driver in Indiranagar tomorrow morning',
-                'I need help with gardening this week',
+                '2 hours of house cleaning in Indiranagar',
+                'What can you do?',
               ].map((s) => (
                 <button
                   key={s}
@@ -192,6 +175,7 @@ export function Chat() {
             message={m}
             isCustomer={m.role === 'customer'}
             onSuggest={handleSuggest}
+            onDecision={i === messages.length - 1 && !sending ? (text, card) => void send(text, card) : undefined}
           />
         ))}
         {sending && (
@@ -205,6 +189,7 @@ export function Chat() {
         )}
       </div>
 
+      {sendError && <p role="alert" className="p-3 text-sm text-red-700">{sendError}</p>}
       <form onSubmit={handleSend} className="border-t border-slate-200 bg-white p-4">
         <label htmlFor="chat-input" className="sr-only">
           Message
@@ -214,7 +199,7 @@ export function Chat() {
             id="chat-input"
             ref={inputRef}
             className="input min-h-[44px] flex-1 resize-none py-2"
-            placeholder="Ask for help (e.g. “I need my bathroom cleaned today”)"
+            placeholder="Describe what you need"
             value={input}
             rows={1}
             onChange={(e) => setInput(e.target.value)}

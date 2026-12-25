@@ -36,16 +36,13 @@ router.post(
       }
       await c.query(`INSERT INTO support_tickets (id, customer_id, booking_id, order_id, type, description, status)
         VALUES ($1,$2,$3,$4,$5,$6,'open')`, [id,customerId,booking_id ?? null,order_id ?? null,type,description]);
+      if (type === 'incident') {
+        await c.query(
+          "INSERT INTO incidents (id, ticket_id, severity, description) VALUES ($1,$2,'high',$3)",
+          [uuidv4(), id, description]
+        );
+      }
     });
-
-    if (type === 'incident') {
-      const incidentId = uuidv4();
-      await db().query(
-        `INSERT INTO incidents (id, ticket_id, severity, description)
-         VALUES ($1,$2,'high',$3)`,
-        [incidentId, id, description]
-      );
-    }
 
     res.status(201).json({
       ticket: { id, customer_id: customerId, booking_id, type, status: 'open' },

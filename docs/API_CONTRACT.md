@@ -3,11 +3,11 @@
 ## Conventions
 - Base path: `/api/v1`
 - Auth: Bearer JWT in `Authorization` header
-- Errors: RFC 7807 Problem Details (`type`, `title`, `status`, `detail`, `instance`)
-- Idempotency: `Idempotency-Key` header on state-changing POST/PUT
+- Errors use HTTP status and a message, with error codes on most routes. Legacy variants still exist.
+- Idempotency is operation-specific. There is no global retry header.
 - Request IDs: `X-Request-ID` header; echoed in response
 - Versioning: URL versioning (`/api/v1/`); breaking changes increment version
-- Rate limits: per-endpoint, per-user; 429 on exceed
+- Rate limits apply by IP and route group per process. Exceeding them returns 429.
 - All money in INR minor units (paise) unless noted
 
 ## Auth
@@ -16,7 +16,15 @@
 | /auth/register | POST | none | Customer/provider registration |
 | /auth/login | POST | none | Login, returns session token |
 | /auth/logout | POST | bearer | Invalidate session |
-| /me | GET | bearer | Current user profile |
+| /auth/me | GET | bearer | Current user profile |
+
+## Scheduled cleaning and conversations (v1 update, 15 December 2026)
+
+- POST /conversations/:id/messages is customer-only. Send content (1–4000 characters). Optional client_key (8–100 letters, numbers, underscore, hyphen) must be reused for identical retries only. A card decision sends yes or cancel with request_id and draft_version from the current request_draft. A stale card or changed retry payload returns 409. Plain text confirmations remain supported.
+- GET messages checks ownership (404 otherwise), returns the latest 100 in ascending order, including metadata.card and reply. Types include needs_details, request_draft, request_sent, compliance_block and categories.
+- Cleaning requires area, scope, address, hours (0.5–12 in half hours), budget_max (1–10000000 whole INR) and scheduled_for (future ISO timestamp with offset). Partial drafts remain collecting_details. Confirmation requests offers. Offers use whole INR and return 201 on creation, 200 on identical price replay. Acceptance still requires explicit confirmation. Closed orders hide the address from providers.
+- /admin/requests lists up to 100 recent canonical requests with order_id and order_status. /admin/providers/:id/verify is admin-only for pending or under_review profiles. Concurrent decisions return 409 after one wins.
+- In production /market/options returns scheduledOnly=true and other instant market routes are unavailable. GET /live is liveness. GET /health signals 503 when configured DB prerequisites are missing.
 
 ## Conversations
 | Endpoint | Method | Auth | Description |

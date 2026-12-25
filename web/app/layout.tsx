@@ -2,8 +2,8 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Askora',
-  description: 'Askora — Your needs. The right people. A chat-first marketplace, starting in Bengaluru.',
+  title: 'ShoporA — built by BuildorA',
+  description: 'ShoporA, built by BuildorA. Find goods, services and work nearby, starting in Bengaluru.',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { api } from '@/app/lib/api';
+import { api, setToken } from '@/app/lib/api';
 
 interface SignInProps {
   onLogin: (token: string) => void;
@@ -19,17 +19,17 @@ export function SignIn({ onLogin }: SignInProps) {
     setError('');
     setSubmitting(true);
     try {
-      const res = await api.auth.login({ email, password });
+      const res = await api.auth.login({ email: email.trim(), password });
       if (res.ok) {
         const data = await res.json();
-        localStorage.setItem('everyday_ai_token', data.token);
+        setToken(data.token);
         onLogin(data.token);
       } else {
         const err = await res.json();
         setError(err.message || 'Login failed');
       }
     } catch {
-      setError('Login failed');
+      setError('Could not reach ShoporA. Check your connection and try again.');
     } finally {
       setSubmitting(false);
     }
@@ -37,31 +37,40 @@ export function SignIn({ onLogin }: SignInProps) {
 
   const handleRegister = async (e: React.MouseEvent) => {
     e.preventDefault();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setError('Enter a valid email address.');
+      return;
+    }
+    if (password.length < 8 || new TextEncoder().encode(password).length > 72) {
+      setError('Use at least 8 characters and no more than 72 bytes for your password.');
+      return;
+    }
     setError('');
     setSubmitting(true);
     try {
-      const res = await api.auth.register({ email, password, role });
+      const res = await api.auth.register({ email: email.trim(), password, role });
       if (res.ok) {
         const data = await res.json();
-        localStorage.setItem('everyday_ai_token', data.token);
+        setToken(data.token);
         onLogin(data.token);
       } else {
         const err = await res.json();
         setError(err.message || 'Registration failed');
       }
     } catch {
-      setError('Registration failed');
+      setError('Could not reach ShoporA. Check your connection and try again.');
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <div className="flex h-screen items-center justify-center bg-slate-50">
+    <div className="flex items-center justify-center">
       <div className="w-full max-w-md p-8 bg-white rounded-2xl border border-slate-200 shadow-sm">
-        <h1 className="text-2xl font-bold text-slate-900 mb-2">Welcome to Askora</h1>
+        <h1 className="text-2xl font-bold text-slate-900">Welcome to ShoporA</h1>
+        <small className="block mb-3 text-emerald-800">built by BuildorA</small>
         <p className="text-sm text-slate-600 mb-6">
-          Your needs. The right people. Starting with local services in Bengaluru.
+          Sign in or create an account. Use at least 8 characters for a new password.
         </p>
 
         <form onSubmit={handleLogin} className="space-y-3">
@@ -81,7 +90,7 @@ export function SignIn({ onLogin }: SignInProps) {
             onChange={(e) => setPassword(e.target.value)}
             required
           />
-          <label className="label" htmlFor="signin-role">I am a</label>
+          <label className="label" htmlFor="signin-role">Initial role · you can also find work later</label>
           <select id="signin-role"
             className="input"
             value={role}
@@ -100,7 +109,7 @@ export function SignIn({ onLogin }: SignInProps) {
         </form>
 
         <p className="mt-4 text-center text-xs text-slate-500">
-          Don't have an account?
+          Don&apos;t have an account?
         </p>
         <button
           type="button"
@@ -112,12 +121,12 @@ export function SignIn({ onLogin }: SignInProps) {
         </button>
 
         {error && (
-          <div className="mt-3 p-2 rounded text-sm text-rose-700 bg-rose-50 border border-rose-100">
+          <div role="alert" className="mt-3 p-2 rounded text-sm text-rose-700 bg-rose-50 border border-rose-100">
             {error}
           </div>
         )}
         <p className="mt-4 text-[11px] text-slate-400 text-center">
-          Demo mode — sample data only. No real bookings or payments.
+          Requests connect you with people. No payments are taken here.
         </p>
       </div>
     </div>

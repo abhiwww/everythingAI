@@ -12,35 +12,65 @@ export default function AdminConsole() {
   const [audit, setAudit] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    try {
+      const auth = await api.auth.me();
+      if (!auth.ok) { setUser(null); return; }
+      const { user: viewer } = await auth.json();
+      setUser(viewer);
+      if (!['admin', 'support'].includes(viewer.role)) return;
+      const [p, r, a] = await Promise.all([api.admin.providers(), api.admin.requests(),
+        viewer.role === 'admin' ? api.admin.audit() : null]);
+      if (!p.ok || !r.ok || (a && !a.ok)) throw new Error();
+      setProviders((await p.json()).providers);
+      setRequests((await r.json()).requests);
+      setAudit(a ? (await a.json()).audit : []);
+    } catch {
+      setError('Could not refresh the queue. Reload before making any decisions.');
+    } finally {
+      setLoading(false);
+    }
+  }
   useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('everyday_ai_token') : null;
-    if (!token) return;
-    api.auth.me().then((r) => (r.ok ? r.json() : null)).then((d) => setUser(d?.user));
-    api.admin.providers().then((r) => (r.ok ? r.json() : null)).then((d) => setProviders(d?.providers ?? []));
-    api.admin.requests().then((r) => (r.ok ? r.json() : null)).then((d) => setRequests(d?.requests ?? []));
-    api.admin.audit().then((r) => (r.ok ? r.json() : null)).then((d) => setAudit(d?.audit ?? []));
-    setLoading(false);
+    const timer = window.setTimeout(load, 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
+  async function review(id: string, decision: 'approved' | 'rejected', reason: string) {
+    if (!reason.trim() || busy) return;
+    setBusy(true);
+    try {
+      const response = await api.admin.review(id, decision, reason.trim());
+      if (!response.ok) throw new Error();
+      await load();
+    } catch {
+      setError('Review could not be confirmed. Reload to check the latest decision.');
+    } finally { setBusy(false); }
+  }
+
   if (loading) return <div className="p-8">Loading admin console…</div>;
+  if (error) return <div role="alert" className="p-8">{error} <button onClick={() => location.reload()}>Reload</button></div>;
   if (!user || (user.role !== 'admin' && user.role !== 'support')) {
-    return <div className="p-8">Admin access required.</div>;
+    return <div className="p-8">Admin access required.<a href="/chat" className="ml-2 underline">Sign in</a></div>;
   }
 
   return (
     <div className="flex h-screen bg-slate-50">
-      <Sidebar user={user} onLogout={() => { localStorage.removeItem('everyday_ai_token'); window.location.href = '/'; }} />
-      <div className="flex-1 p-8">
+      <Sidebar user={user} onLogout={() => { void api.auth.logout().finally(() => window.location.reload()); }} />
+      <div className="min-w-0 flex-1 overflow-auto p-8">
         <div className="flex items-center justify-between mb-6">
           <div>
             <h1 className="text-2xl font-bold text-slate-900">Admin Console</h1>
-            <p className="text-slate-600">Provider verification, request queue, and audit trail.</p>
+            <p className="text-slate-600">Latest 100 records per queue. Review documents separately before approval.</p>
           </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-8">
           <StatCard icon={Users} label="Providers" value={providers.length} />
-          <StatCard icon={List} label="Pending requests" value={requests.filter((r: any) => r.status === 'provider_pending').length} />
+          <StatCard icon={List} label="Pending requests" value={requests.filter((r: any) => ['matching','quoted'].includes(r.status)).length} />
           <StatCard icon={Clock} label="Confirmed" value={requests.filter((r: any) => r.status === 'confirmed').length} />
           <StatCard icon={FileText} label="Audit events" value={audit.length} />
         </div>
@@ -64,7 +94,23 @@ export default function AdminConsole() {
                       <span className={`status-badge ${p.verification_status}`}>{p.verification_status}</span>
                     </td>
                     <td className="py-2">
-                      <button className="text-xs text-blue-600 hover:underline">Review</button>
+                      {user.role === 'admin' && ['pending','under_review'].includes(p.verification_status) && (
+                        <details><summary className="cursor-pointer text-blue-700">Review</summary>
+                          <p>{p.service_areas.join(', ')}</p>
+                          <form onSubmit={event => {
+                            event.preventDefault();
+                            const data = new FormData(event.currentTarget);
+                            void review(p.id, data.get('decision') === 'approved' ? 'approved' : 'rejected', String(data.get('reason')));
+                          }}>
+                            <label>Decision<select name="decision" className="input" required defaultValue="">
+                              <option value="" disabled>Select decision</option>
+                              <option value="approved">Approve</option><option value="rejected">Reject</option>
+                            </select></label>
+                            <label>Review reason<input className="input" required name="reason" maxLength={500} pattern={String.raw`.*\S.*`} /></label>
+                            <button className="btn-primary" disabled={busy}>Save review</button>
+                          </form>
+                        </details>
+                      )}
                     </td>
                   </tr>
                 ))}

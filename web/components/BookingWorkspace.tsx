@@ -1,20 +1,19 @@
 'use client';
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { api, setToken } from '@/app/lib/api';
+import { api, apiRequest, setToken } from '@/app/lib/api';
 import { SignIn } from '@/app/signin';
 
 type Row = { id: string; status: string; attributes: Record<string, string | number>; price?: string; total?: string; provider_name?: string; valid_until?: string; offer_status?: string; message?: string };
 async function call(path: string, body?: unknown) {
-  const r = await fetch(`/api/v1${path}`, { method: body === undefined ? 'GET' : 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('everyday_ai_token') || ''}` },
+  const r = await apiRequest(path, { method: body === undefined ? 'GET' : 'POST',
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   const data = await r.json();
   if (!r.ok) throw new Error(data.message || 'Request failed. Please retry.');
   return data;
 }
 const areas = ['Indiranagar', 'Koramangala', 'HSR Layout', 'Whitefield'];
-function Area() { return <label>Area<select className="input" name="area">{areas.map(a => <option key={a}>{a}</option>)}</select></label>; }
+function Area({ value }: { value?: string }) { return <label>Area<select className="input" name="area" defaultValue={value}>{areas.map(a => <option key={a}>{a}</option>)}</select></label>; }
 export function BookingWorkspace({ provider = false }: { provider?: boolean }) {
   const [user, setUser] = useState<{ email: string; role: string } | null>(null);
   const [ready, setReady] = useState(false);
@@ -69,12 +68,12 @@ export function BookingWorkspace({ provider = false }: { provider?: boolean }) {
     } }), 'Draft created. Review it below before sending to providers.');
   }
   if (!ready) return <main className="p-8" role="status">Loading bookings…</main>;
-  if (!user) return <SignIn onLogin={token => { setToken(token); localStorage.setItem('everyday_ai_token', token); window.location.reload(); }} />;
+  if (!user) return <SignIn onLogin={token => { setToken(token); window.location.reload(); }} />;
   if (user.role !== (provider ? 'provider' : 'customer')) return <main className="p-8">This page is for {provider ? 'providers' : 'customers'}. <Link href={user.role === 'provider' ? '/providers/requests' : '/bookings'}>Open your workspace</Link></main>;
   return <main className="mx-auto max-w-5xl space-y-6 p-4 sm:p-8">
     <header className="flex flex-wrap items-center justify-between gap-3"><div><Link href="/" className="text-sm underline">Back to chat</Link><h1 className="text-2xl font-bold">{provider ? 'Provider workspace' : 'My bookings'}</h1><p>{user.email}</p></div>
       <button className="btn-secondary" disabled={busy} onClick={() => action(refresh, 'Updated.')}>Refresh</button>
-      <button className="btn-secondary" onClick={() => { localStorage.removeItem('everyday_ai_token'); setToken(null); setUser(null); }}>Sign out</button></header>
+      <button className="btn-secondary" onClick={() => { void api.auth.logout(); setUser(null); }}>Sign out</button></header>
     {demo && <p className="rounded-lg bg-amber-100 p-3">Demo environment — test bookings only. No payments are collected.</p>}
     <p>Home cleaning in Bengaluru. A provider sends an offer; the customer reviews and accepts it to confirm. Cancel before work starts; contact support afterwards. No payment is taken here.</p>
     {error && <p role="alert" className="rounded-lg bg-rose-100 p-3">{error}</p>}
@@ -100,19 +99,19 @@ export function BookingWorkspace({ provider = false }: { provider?: boolean }) {
         <h3 className="font-semibold">{String(r.attributes.scope || 'Home cleaning')} · {String(r.attributes.area)}</h3>
         <p>{r.status.replaceAll('_', ' ')} · {String(r.attributes.hours)} hours · Budget ₹{String(r.attributes.budget_max || 'not specified')}</p>
         {r.attributes.scheduled_for && <p>{new Date(String(r.attributes.scheduled_for)).toLocaleString()}</p>}
-        {!provider && <p>{String(r.attributes.address || 'Create a new request with an address before booking.')}</p>}
+        {!provider && <p>{String(r.attributes.address || 'Add your service address below.')}</p>}
         {!provider && ['awaiting_confirmation', 'collecting_details'].includes(r.status) && <details className="rounded-lg border p-3"><summary>Complete or edit details</summary><form className="mt-3 grid gap-3 sm:grid-cols-2" onSubmit={e => {
           e.preventDefault(); const f = new FormData(e.currentTarget);
           void action(() => call(`/requests/${r.id}/details`, { attributes: { scope: f.get('scope'), area: f.get('area'), address: f.get('address'), hours: Number(f.get('hours')), budget_max: Number(f.get('budget')), scheduled_for: new Date(String(f.get('date'))).toISOString() } }), 'Details saved. Review and send to providers.');
         }}>
-          <label>Cleaning scope<input className="input" name="scope" defaultValue={String(r.attributes.scope || '')} required /></label><Area />
+          <label>Cleaning scope<input className="input" name="scope" defaultValue={String(r.attributes.scope || '')} required /></label><Area value={String(r.attributes.area || '')} />
           <label>Address<input className="input" name="address" defaultValue={String(r.attributes.address || '')} minLength={5} required /></label>
           <label>Service date and time<input className="input" type="datetime-local" name="date" required /></label>
           <label>Service hours<input className="input" type="number" name="hours" min="0.5" max="12" step="0.5" defaultValue={Number(r.attributes.hours || 2)} required /></label>
           <label>Budget (INR)<input className="input" type="number" name="budget" min="1" max="10000000" defaultValue={Number(r.attributes.budget_max || 1000)} required /></label>
           <button className="btn-secondary" disabled={busy}>Save details</button>
         </form></details>}
-        {!provider && ['awaiting_confirmation', 'collecting_details'].includes(r.status) && <button disabled={busy} className="btn-primary" onClick={() => action(() => call(`/requests/${r.id}/confirm`, {}), 'Request sent. Waiting for provider offers.')}>Send to providers</button>}
+        {!provider && r.status === 'awaiting_confirmation' && <button disabled={busy} className="btn-primary" onClick={() => action(() => call(`/requests/${r.id}/confirm`, {}), 'Request sent. Waiting for provider offers.')}>Send to providers</button>}
         {!provider && ['awaiting_confirmation', 'collecting_details', 'matching', 'quoted', 'confirmed'].includes(r.status) && <button disabled={busy} className="btn-secondary ml-2" onClick={() => action(() => call(`/requests/${r.id}/cancel`, {}), 'Request cancelled.')}>Cancel request</button>}
         {provider && (r.offer_status ? <p>Your offer: {r.offer_status}</p> : <form className="flex flex-wrap items-end gap-3" onSubmit={e => {
           e.preventDefault(); const f = new FormData(e.currentTarget);
@@ -130,7 +129,7 @@ export function BookingWorkspace({ provider = false }: { provider?: boolean }) {
     <section className="space-y-3"><h2 className="text-lg font-semibold">Booking history</h2>{orders.length === 0 && <p>No confirmed bookings yet.</p>}
       {orders.map(o => <article key={o.id} className="card space-y-2 p-5" data-testid="booking"><h3 className="font-semibold">{o.provider_name} · ₹{o.total}</h3><p>Booking status: <strong>{o.status.replaceAll('_', ' ')}</strong></p>
         <Link href={`/support?order=${o.id}`} className="block underline">Get help with this booking</Link>
-        <p>{String(o.attributes.scope)} · {String(o.attributes.address)}</p><p>{new Date(String(o.attributes.scheduled_for)).toLocaleString()} · {String(o.attributes.hours)} hours</p>
+        <p>{String(o.attributes.scope)} · {String(o.attributes.address || 'Address hidden')}</p><p>{new Date(String(o.attributes.scheduled_for)).toLocaleString()} · {String(o.attributes.hours)} hours</p>
         {provider && ['confirmed', 'preparing', 'in_progress'].includes(o.status) && <button className="btn-primary" disabled={busy} onClick={() => action(() => call(`/orders/${o.id}/status`, { status: o.status === 'in_progress' ? 'completed' : 'in_progress' }), 'Booking status updated.')}>{o.status === 'in_progress' ? 'Mark completed' : 'Start service'}</button>}
         {provider && ['confirmed', 'preparing'].includes(o.status) && <button className="btn-secondary ml-2" disabled={busy} onClick={() => action(() => call(`/orders/${o.id}/status`, { status: 'cancelled', reason: 'Provider unavailable' }), 'Booking cancelled.')}>Decline booking</button>}
       </article>)}</section>

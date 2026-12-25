@@ -9,6 +9,7 @@
  * to claim real provider availability in production.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, type PoolClient, type QueryResult } from 'pg';
 import { logger } from '../logger.js';
 
@@ -37,7 +38,13 @@ function getPool(): Pool {
   return pool;
 }
 
+// Keep chat, request creation, compliance audit and nested workflow commands
+// on the same checked-out connection until the outer transaction completes.
+export const activeTransaction = new AsyncLocalStorage<PoolClient>();
+
 export function db(): DbClient {
+  const client = activeTransaction.getStore();
+  if (client) return { query: client.query.bind(client), connect: async () => { throw new Error('Already in transaction'); } };
   if (!isPostgresConfigured()) {
     if (process.env.NODE_ENV === 'production') throw new Error('DATABASE_URL is required in production');
     return memoryDb();
@@ -123,8 +130,11 @@ function querySelect(text: string, params: unknown[]) {
     }
   }
 
-  // Handle ORDER BY created_at DESC
-  if (text.match(/ORDER BY created_at DESC/i)) {
+  if (table === 'messages' && /ORDER BY created_at DESC, turn_sequence DESC/i.test(text)) {
+    filtered = [...filtered].reverse();
+  } else if (/ORDER BY updated_at DESC/i.test(text)) {
+    filtered = [...filtered].reverse().sort((a,b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+  } else if (text.match(/ORDER BY created_at DESC/i)) {
     filtered = [...filtered].sort((a: any, b: any) =>
       new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
     );

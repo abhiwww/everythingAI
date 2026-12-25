@@ -6,7 +6,7 @@
  */
 
 import 'dotenv/config';
-import { db } from '../src/db/index.js';
+import { closeDatabase, db } from '../src/db/index.js';
 import { CATEGORIES } from '../src/domain/taxonomy.js';
 
 async function main() {
@@ -69,5 +69,5 @@ async function main() {
 
 main().catch((err) => {
   console.error('Category seed failed:', err);
-  process.exit(1);
-});
+  process.exitCode = 1;
+}).finally(closeDatabase);

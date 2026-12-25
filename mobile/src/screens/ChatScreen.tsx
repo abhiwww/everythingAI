@@ -16,7 +16,10 @@ import {
 } from 'react-native';
 import { api } from '../api';
 
+import { useNavigation } from '@react-navigation/native';
+
 export default function ChatScreen() {
+  const navigation = useNavigation<any>();
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<any[]>([]);
   const [input, setInput] = useState('');
@@ -70,55 +73,42 @@ export default function ChatScreen() {
     scrollToBottom();
   }, [messages]);
 
-  const handleSend = async (e: any) => {
-    e?.preventDefault?.();
-    if (!input.trim() || !conversationId || sending) return;
-    const text = input;
-    setInput('');
+  const retry = useRef<{ payload: string; key: string } | null>(null);
+  const inFlight = useRef(false);
+  const send = async (text: string, card?: { request_id: string; draft_version: string }) => {
+    if (!text || !conversationId || inFlight.current) return;
+    const body = { content: text, request_id: card?.request_id, draft_version: card?.draft_version };
+    const payload = JSON.stringify(body);
+    if (retry.current?.payload !== payload) {
+      retry.current = { payload, key: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) };
+    }
+    inFlight.current = true;
     setSending(true);
-
-    setMessages((prev) => [
-      ...prev,
-      { role: 'customer', content: text, created_at: new Date().toISOString() },
-    ]);
-
     try {
-      const res = await api.conversations.send(conversationId, { content: text });
-      if (res.ok) {
-        const data = await res.json();
-        const assistant = data.assistant || { reply: '', demo_mode: false };
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: assistant.reply,
-            created_at: new Date().toISOString(),
-            metadata: assistant,
-          },
-        ]);
-      } else {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: 'Sorry, something went wrong. Please try again.',
-            created_at: new Date().toISOString(),
-          },
-        ]);
+      const response = await api.conversations.send(conversationId, { ...body, client_key: retry.current.key });
+      const data = await response.json();
+      if (!response.ok) {
+        setSendError(data.message || 'Check the request and try again.');
+        return;
       }
-    } catch {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: 'Sorry, something went wrong. Please try again.',
-          created_at: new Date().toISOString(),
-        },
+      retry.current = null;
+      if (!card) setInput('');
+      setSendError('');
+      const now = new Date().toISOString();
+      setMessages(prev => [...prev,
+        { id: data.customerMessageId, role: 'customer', content: text, created_at: now },
+        { id: data.customerMessageId + '-reply', role: 'assistant', content: data.assistant.reply,
+          created_at: now, metadata: data.assistant },
       ]);
+    } catch {
+      setSendError('Connection lost. Send again to retry, or reload to check your history.');
     } finally {
+      inFlight.current = false;
       setSending(false);
     }
   };
+  const [sendError, setSendError] = useState('');
+  const handleSend = () => void send(input.trim());
 
   if (!conversationId) {
     return (
@@ -144,7 +134,7 @@ export default function ChatScreen() {
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
       >
-        {messages.map((m) => (
+        {messages.map((m, index) => (
           <View
             key={m.id || m.created_at}
             style={[
@@ -154,7 +144,7 @@ export default function ChatScreen() {
           >
             {m.role !== 'customer' && (
               <View style={styles.assistantHeader}>
-                <Text style={styles.assistantName}>Askora</Text>
+                <Text style={styles.assistantName}>ShoporA</Text>
                 {m.metadata?.demo_mode && (
                   <View style={styles.demoBadge}>
                     <Text style={styles.demoBadgeText}>Demo data — not real</Text>
@@ -188,6 +178,25 @@ export default function ChatScreen() {
                 ))}
               </View>
             )}
+            {m.metadata?.card && (
+              <View style={styles.confirmationCard}>
+                <Text style={styles.confirmationTitle}>
+                  {m.metadata.card.category?.name || 'ShoporA'} · {String(m.metadata.card.type).replace(/_/g, ' ')}
+                </Text>
+                {index === messages.length - 1 && m.metadata.card.type === 'request_draft' && m.metadata.card.draft_version && <>
+                  <TouchableOpacity accessibilityRole="button" disabled={sending} style={styles.confirmButton}
+                    onPress={() => send('yes', m.metadata.card)}>
+                    <Text style={styles.confirmButtonText}>Request offers</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity accessibilityRole="button" disabled={sending} style={styles.backButton}
+                    onPress={() => send('cancel', m.metadata.card)}>
+                    <Text style={styles.backButtonText}>Cancel draft</Text>
+                  </TouchableOpacity>
+                </>}
+                {!!m.metadata.card.request_id && <TouchableOpacity accessibilityRole="button"
+                  onPress={() => navigation.navigate('Bookings')}><Text>Review in My bookings</Text></TouchableOpacity>}
+              </View>
+            )}
             {m.metadata?.service_card && (
               <View style={styles.cardContainer}>
                 <ServiceCard card={m.metadata.service_card} />
@@ -195,7 +204,7 @@ export default function ChatScreen() {
             )}
             {m.metadata?.confirmation_card && (
               <View style={styles.cardContainer}>
-                <ConfirmationCard card={m.metadata.confirmation_card} />
+                <ConfirmationCard card={m.metadata.confirmation_card} review={() => navigation.navigate('Bookings')} />
               </View>
             )}
             {m.metadata?.status_card && (
@@ -207,6 +216,7 @@ export default function ChatScreen() {
         ))}
       </ScrollView>
 
+      {!!sendError && <Text accessibilityRole="alert">{sendError}</Text>}
       <View style={styles.inputContainer}>
         <TextInput
           style={styles.input}
@@ -257,7 +267,7 @@ function ServiceCard({ card }: { card: any }) {
 }
 
 /** Confirmation card shown in chat */
-function ConfirmationCard({ card }: { card: any }) {
+function ConfirmationCard({ card, review }: { card: any; review: () => void }) {
   return (
     <View style={styles.confirmationCard}>
       <View style={styles.confirmationHeader}>
@@ -287,16 +297,10 @@ function ConfirmationCard({ card }: { card: any }) {
       </View>
       <Text style={styles.confirmationTerms}>{card.terms}</Text>
       <View style={styles.confirmationActions}>
-        <TouchableOpacity style={styles.confirmButton} onPress={() => {}}>
-          <Text style={styles.confirmButtonText}>Confirm request</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.backButton} onPress={() => {}}>
-          <Text style={styles.backButtonText}>Back</Text>
+        <TouchableOpacity style={styles.confirmButton} onPress={review}>
+          <Text style={styles.confirmButtonText}>Review in My bookings</Text>
         </TouchableOpacity>
       </View>
-      <Text style={styles.confirmationNote}>
-        Pressing Confirm sends a request to the provider — it is not a booking until they accept.
-      </Text>
     </View>
   );
 }

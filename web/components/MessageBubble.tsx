@@ -37,10 +37,12 @@ export function MessageBubble({
   message,
   isCustomer = false,
   onSuggest,
+  onDecision,
 }: {
   message: any;
   isCustomer?: boolean;
   onSuggest?: (text: string) => void;
+  onDecision?: (text: string, card: { request_id: string; draft_version: string }) => void;
 }) {
   const [cardAction, setCardAction] = useState<'idle' | 'selected'>('idle');
   const meta = message.metadata || {};
@@ -68,12 +70,25 @@ export function MessageBubble({
           <div className="flex items-center gap-2 mb-1.5">
             <Bot className="w-4 h-4 text-slate-400" />
             <span className="text-[10px] font-medium text-slate-500 uppercase tracking-wider">
-              Askora
+              ShoporA
             </span>
             {demoMode && <span className="demo-badge">Demo data — not real</span>}
           </div>
         )}
         <div className="prose-sm max-w-full break-words whitespace-pre-wrap">{content}</div>
+        {meta.card && (
+          <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
+            <strong>{meta.card.category?.name || 'ShoporA'} · {{
+              needs_details: 'Details needed', request_draft: 'Review draft',
+              request_sent: 'Waiting for offers', compliance_block: 'Unavailable', categories: 'Explore services',
+            }[meta.card.type as string]}</strong>
+            {meta.card.type === 'request_draft' && meta.card.draft_version && onDecision &&
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button type="button" className="btn-primary" onClick={() => onDecision('yes', meta.card)}>Request offers</button>
+                <button type="button" className="btn-secondary" onClick={() => onDecision('cancel', meta.card)}>Cancel draft</button>
+              </div>}
+          </div>
+        )}
         {meta.card?.request_id && <a className="mt-3 block font-medium underline" href="/bookings">Complete details, review offers and track this request</a>}
 
         {warning && (
@@ -126,9 +141,9 @@ export function MessageBubble({
 
         {statusCard && <BookingStatusPreview card={statusCard} />}
       </div>
-      {isCustomer && (
+      {isCustomer && message.created_at && (
         <span className="ml-2 text-[10px] text-slate-400 mt-0.5">
-          {new Date(message.created_at || Date.now()).toLocaleTimeString([], {
+          {new Date(message.created_at).toLocaleTimeString([], {
             hour: '2-digit',
             minute: '2-digit',
           })}

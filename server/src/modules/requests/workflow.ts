@@ -3,7 +3,8 @@ import { db } from '../../db/index.js';
 import { transaction, WorkflowError } from '../../db/transaction.js';
 import { getCategory } from '../../domain/taxonomy.js';
 import { checkCompliance, checkProviderEligibility } from '../../domain/compliance.js';
-import { canOrderTransition, validateAttributes, OrderStatus } from '../../domain/request-flow.js';
+import { config } from '../../config.js';
+import { estimatePrice, summariseRequest, missingAttributes, canOrderTransition, validateAttributes, OrderStatus } from '../../domain/request-flow.js';
 
 const fail = (status: number, message: string): never => { throw new WorkflowError(status, message); };
 const ok = (data: any, httpStatus = 200) => ({ ok: true as const, httpStatus, data });
@@ -27,7 +28,7 @@ function validateRequest(row: any) {
   if (compliance.decision !== 'allow') fail(422, compliance.message);
   // First production slice: scheduled home cleaning. Other categories remain
   // discoverable in the catalogue but cannot silently enter an unverified flow.
-  if (category.slug !== 'house_cleaning') fail(422, 'Booking is currently available for home cleaning only.');
+  if (!config.featureCleaning || category.slug !== 'house_cleaning') fail(422, 'Booking is currently available for home cleaning only.');
   const start = new Date(attrs.scheduled_for);
   const hours = Number(attrs.hours);
   if (!Number.isFinite(start.getTime()) || start.getTime() <= Date.now()) fail(400, 'Choose a future date and time.');
@@ -59,15 +60,20 @@ async function requestEvent(c: PoolClient, row: any, status: string, actor: stri
   await c.query('INSERT INTO request_events (request_id, from_status, to_status, actor_id) VALUES ($1,$2,$3,$4)', [row.id, row.status, status, actor]);
 }
 
-export async function updateDraft(customerId: string, requestId: string, attributes: Record<string, unknown>): Promise<any> {
+export async function updateDraft(customerId: string, requestId: string, attributes: Record<string, unknown>, allowPartial = false): Promise<any> {
   return transaction(async c => {
     const row = await lockedRequest(c, requestId);
     if (row.customer_id !== customerId) fail(403, 'You do not own this request');
     if (!['collecting_details', 'awaiting_confirmation'].includes(row.status)) fail(409, 'Only a draft can be edited');
     const merged = { ...row.attributes, ...attributes };
-    validateRequest({ ...row, attributes: merged });
-    const result = await c.query("UPDATE requests SET attributes = $2::jsonb, status = 'awaiting_confirmation' WHERE id = $1 RETURNING *", [row.id, JSON.stringify(merged)]);
-    await requestEvent(c, row, 'awaiting_confirmation', customerId);
+    const category = getCategory(row.category_slug)!;
+    const partial = allowPartial && missingAttributes(category, merged).length > 0;
+    if (!partial) validateRequest({ ...row, attributes: merged });
+    const status = partial ? 'collecting_details' : 'awaiting_confirmation';
+    const result = await c.query(`UPDATE requests SET attributes = $2::jsonb, status = $3,
+      price_estimate = $4::jsonb, summary = $5, updated_at = now() WHERE id = $1 RETURNING *`,
+      [row.id, JSON.stringify(merged), status, JSON.stringify(estimatePrice(category, merged)), summariseRequest(category, merged)]);
+    await requestEvent(c, row, status, customerId);
     return ok({ request: result.rows[0] });
   });
 }
@@ -92,7 +98,7 @@ export async function createOffer(input: { providerUserId: string; requestId: st
     const { attrs } = validateRequest(row);
     const profiles = await c.query('SELECT id FROM provider_profiles WHERE user_id = $1', [input.providerUserId]);
     const provider = await eligible(c, profiles.rows[0]?.id, row);
-    if (!Number.isFinite(input.price) || input.price <= 0 || input.price > Number(attrs.budget_max)) fail(400, 'Offer must be positive and within the customer budget');
+    if (!Number.isSafeInteger(input.price) || input.price <= 0 || input.price > Number(attrs.budget_max)) fail(400, 'Enter a positive whole-rupee offer within the customer budget');
     const prior = await c.query('SELECT * FROM request_offers WHERE request_id = $1 AND provider_id = $2', [row.id, provider.id]);
     if (prior.rows[0]) {
       if (prior.rows[0].status === 'offered' && Number(prior.rows[0].price) === input.price) return ok({ offer: prior.rows[0] });
@@ -147,10 +153,16 @@ export async function getOrderRow(orderId: string): Promise<any> {
   return (await db().query('SELECT * FROM orders WHERE id = $1', [orderId])).rows[0] ?? null;
 }
 
+export function visibleOrder(order: any, role: string) {
+  if (role !== 'provider' || ['confirmed', 'preparing', 'in_progress'].includes(order.status)) return order;
+  const { area, hours, scope, scheduled_for } = order.attributes;
+  return { ...order, attributes: { area, hours, scope, scheduled_for } };
+}
+
 export async function listOrders(userId: string, role = 'customer'): Promise<any> {
   const column = role === 'provider' ? 'p.user_id' : 'o.customer_id';
   return (await db().query(`SELECT o.*, p.display_name AS provider_name FROM orders o
-    JOIN provider_profiles p ON p.id = o.provider_id WHERE ${column} = $1 ORDER BY o.created_at DESC LIMIT 100`, [userId])).rows;
+    JOIN provider_profiles p ON p.id = o.provider_id WHERE ${column} = $1 ORDER BY o.created_at DESC LIMIT 100`, [userId])).rows.map(row => visibleOrder(row, role));
 }
 
 export async function cancelRequest(customerId: string, requestId: string): Promise<any> {
@@ -184,6 +196,9 @@ export async function advanceOrder(input: { actorId: string; actorRole: string; 
       const profiles = await c.query('SELECT user_id FROM provider_profiles WHERE id = $1', [order.provider_id]);
       if (input.actorRole !== 'provider' || profiles.rows[0]?.user_id !== input.actorId) fail(403, 'Only the assigned provider can update this booking');
     }
+    if (input.actorRole === 'provider' && order.status !== input.to && input.to !== 'cancelled') {
+      await eligible(c, order.provider_id, row);
+    }
     if (order.status === input.to) return ok({ order });
     if (!canOrderTransition(order.status, input.to)) fail(409, 'Invalid booking status transition');
     if (input.to === 'disputed' && !['admin', 'support'].includes(input.actorRole)) fail(403, 'Contact support to open a dispute');
@@ -202,6 +217,7 @@ export async function advanceOrder(input: { actorId: string; actorRole: string; 
 }
 
 export async function providerInbox(userId: string): Promise<any> {
+  if (!config.featureCleaning) return [];
   const result = await db().query(`SELECT r.id, r.category_slug, r.city, r.status, r.created_at,
     jsonb_build_object('scope',r.attributes->'scope','area',r.attributes->'area',
       'hours',r.attributes->'hours','budget_max',r.attributes->'budget_max',
@@ -210,7 +226,7 @@ export async function providerInbox(userId: string): Promise<any> {
     FROM requests r JOIN provider_profiles p ON p.user_id = $1
     JOIN provider_capabilities pc ON pc.provider_id = p.id AND pc.category_slug = r.category_slug
     LEFT JOIN request_offers o ON o.request_id = r.id AND o.provider_id = p.id
-    WHERE r.status IN ('matching','quoted') AND p.verification_status = 'verified' AND pc.status = 'active'
+    WHERE r.category_slug = 'house_cleaning' AND r.status IN ('matching','quoted') AND p.verification_status = 'verified' AND pc.status = 'active'
     AND lower(p.city) = lower(r.city) AND r.customer_id <> $1
     AND EXISTS (SELECT 1 FROM unnest(p.service_areas) area WHERE lower(area) = lower(r.attributes->>'area'))
     ORDER BY r.created_at DESC LIMIT 100`, [userId]);

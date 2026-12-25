@@ -5,6 +5,7 @@
  * implementation of "create a request / confirm it / accept an offer".
  */
 
+import { config } from '../../config.js';
 import { v4 as uuidv4 } from 'uuid';
 import { db, isPostgresConfigured } from '../../db/index.js';
 import { getCategory, type CategoryDefinition } from '../../domain/taxonomy.js';
@@ -282,6 +283,8 @@ export async function confirmRequest(
   const category = getCategory(row.category_slug);
   if (!category) return deny(409, 'unknown_category', 'This category no longer exists');
 
+  if (category.slug !== 'house_cleaning' || !config.featureCleaning)
+    return deny(422, 'not_available', 'Only enabled home cleaning requests can be sent.');
   const attributes = row.attributes ?? {};
   const compliance = checkCompliance({
     text: row.raw_text ?? undefined,
@@ -310,6 +313,8 @@ export async function confirmRequest(
     };
   }
 
+  const validation = validateAttributes(category, attributes);
+  if (!validation.ok) return deny(400, 'invalid_attributes', validation.errors.join('; '));
   if (row.status !== 'awaiting_confirmation' && row.status !== 'collecting_details') {
     return deny(409, 'invalid_state', `Request is ${row.status}, not awaiting confirmation`);
   }

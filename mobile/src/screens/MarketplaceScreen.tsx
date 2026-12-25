@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, ScrollView, Text, TextInput, View } from 'react-native';
-import { API_BASE, getToken } from '../api';
+import { apiRequest } from '../api';
 import { useAuth } from '../context/AuthContext';
 
 async function call(path: string, body?: unknown) {
-  const r = await fetch(`${API_BASE}${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const r = await apiRequest(path, { method: body === undefined ? 'GET' : 'POST', ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   const data = await r.json(); if (!r.ok) throw new Error(data.message || 'Request failed'); return data;
 }
 function Field({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
@@ -29,7 +29,7 @@ export default function MarketplaceScreen() {
     if (!provider) {
       const entries = await Promise.all(r.requests.filter((x: any) => x.status === 'quoted').map(async (x: any) => [x.id,(await call(`/requests/${x.id}/offers`)).offers])); setOffers(Object.fromEntries(entries));
     } else {
-      const r = await fetch(`${API_BASE}/providers/me`, { headers: { Authorization: `Bearer ${getToken()}` } });
+      const r = await apiRequest('/providers/me', { method: 'GET' });
       if(r.status===404) setProfile(null); else if(r.ok) setProfile((await r.json()).provider); else throw new Error('Unable to load provider profile');
     }
   }, [provider]);
@@ -65,7 +65,7 @@ export default function MarketplaceScreen() {
       {!provider && <Text>{r.attributes.address}</Text>}
       {!provider && ['awaiting_confirmation','collecting_details'].includes(r.status) && <>
         <Button title="Save form details to this draft" disabled={busy} onPress={() => act(() => call(`/requests/${r.id}/details`,{attributes:attrs()}),'Draft updated')} />
-        <Button title="Send to providers" disabled={busy} onPress={() => act(() => call(`/requests/${r.id}/confirm`,{}),'Sent to matching providers')} />
+        <Button title="Send to providers" disabled={busy || r.status !== 'awaiting_confirmation'} onPress={() => act(() => call(`/requests/${r.id}/confirm`,{}),'Sent to matching providers')} />
       </>}
       {!provider && ['awaiting_confirmation','collecting_details','matching','quoted','confirmed'].includes(r.status) && <Button title="Cancel request" disabled={busy} onPress={() => act(() => call(`/requests/${r.id}/cancel`,{}),'Cancelled')} />}
       {provider && (r.offer_status ? <Text>Your offer: {r.offer_status}</Text> : <OfferForm row={r} busy={busy} submit={price => act(() => call(`/requests/${r.id}/offers`,{price}),'Offer sent; awaiting customer acceptance')} />)}

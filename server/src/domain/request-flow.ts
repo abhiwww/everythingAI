@@ -9,6 +9,8 @@
  * backend has a provider acceptance (order.status = confirmed).
  */
 
+import { config } from '../config.js';
+import { z } from 'zod';
 import type { AttributeSpec, CategoryDefinition } from './taxonomy.js';
 
 export type RequestStatus =
@@ -109,6 +111,23 @@ export function validateAttributes(
     }
   }
 
+  if (category.slug === 'house_cleaning') {
+    const { area, address, hours, budget_max, scheduled_for, scope } = attributes;
+    if (!isBlank(area) && !config.pilotAreas.some(a => a.trim().toLowerCase() === String(area).toLowerCase() && typeof area === 'string'))
+      errors.push('Choose a supported area: ' + config.pilotAreas.join(', '));
+    if (!isBlank(scope) && (typeof scope !== 'string' || scope.length > 500))
+      errors.push('Describe the cleaning in up to 500 characters.');
+    if (!isBlank(address) && (typeof address !== 'string' || address.trim().length < 5 || address.length > 500))
+      errors.push('Enter an address of 5–500 characters.');
+    if (!isBlank(hours) && (typeof hours !== 'number' || !Number.isInteger(hours * 2) || hours < 0.5 || hours > 12))
+      errors.push('Choose 0.5–12 hours in half-hour steps.');
+    if (!isBlank(budget_max) && (typeof budget_max !== 'number' || !Number.isInteger(budget_max) || budget_max < 1 || budget_max > 10000000))
+      errors.push('Enter a positive whole-rupee budget up to 10000000.');
+    if (!isBlank(scheduled_for) && (typeof scheduled_for !== 'string' ||
+        !z.string().datetime({ offset: true }).safeParse(scheduled_for).success ||
+        !Number.isFinite(Date.parse(scheduled_for)) || Date.parse(scheduled_for) <= Date.now()))
+      errors.push('Choose a valid future date and time.');
+  }
   return { ok: errors.length === 0, errors };
 }
 
@@ -182,8 +201,8 @@ function titleCase(s: string): string {
   return s.replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-const AFFIRMATIVE = /^(yes|yep|yeah|yup|sure|ok|okay|confirm|confirmed|go ahead|do it|book it|proceed|haan|ha|theek hai)\b/i;
-const NEGATIVE = /^(no|nope|nah|cancel|stop|not now|don't|dont)\b/i;
+const AFFIRMATIVE = /^(yes|yep|yeah|yup|sure|ok|okay|confirm|confirmed|go ahead|do it|book it|proceed|haan|ha|theek hai)[.!]?$/i;
+const NEGATIVE = /^(no|nope|nah|cancel|stop|not now|don't|dont)(?: it)?[.!]?$/i;
 
 export function isAffirmative(text: string): boolean {
   return AFFIRMATIVE.test(text.trim());
@@ -206,6 +225,32 @@ export function extractAttributes(
   const next: Record<string, unknown> = { ...existing };
   const keys = new Set(category.requiredAttributes.map((a) => a.key));
   const lower = text.toLowerCase();
+
+  // Never copy a private address or the whole conversation into public scope.
+  if (category.slug === 'house_cleaning') {
+    const address = text.match(/\baddress\s*:\s*([^;\n]+)/i);
+    const publicText = text.replace(/\baddress\s*:\s*[^;\n]+/gi, '').trim();
+    if (address) next.address = address[1].trim();
+    const time = publicText.match(/\b(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d)(:\d\d(?:\.\d+)?)?(Z|[+-]\d\d:\d\d)?(?![\w:+-])/);
+    if (time) next.scheduled_for = time[1] + 'T' + time[2] + (time[3] || ':00') + (time[4] || '+05:30');
+    const duration = publicText.match(/(-?\d+(?:\.\d+)?)\s*(?:hours?|hrs?)\b/i);
+    if (duration) next.hours = Number(duration[1]);
+    const amount = publicText.match(/(?:under|below|max|budget|upto|up to|₹|rs\.?)\s*:?\s*₹?\s*(-?\d+(?:\.\d+)?)(?![\d,])/i);
+    if (amount) next.budget_max = Number(amount[1]);
+    const area = config.pilotAreas.map(a => a.trim()).find(a => a && publicText.toLowerCase().includes(a.toLowerCase()));
+    if (area) next.area = area;
+    const scope = publicText.match(/(?:^|[;\n])\s*scope\s*:\s*([^;\n]+)/i);
+    if (scope) next.scope = scope[1].trim();
+    else if (!next.scope && !address && !time && !amount &&
+      /\b(?:\d+\s*bhk|bedrooms?|bathrooms?|kitchen|floors?|deep clean|house cleaning|clean my house)\b/i.test(publicText)) {
+      next.scope = publicText;
+    }
+    if (/^\d+(?:\.\d+)?$/.test(publicText)) {
+      if (!next.hours) next.hours = Number(publicText);
+      else if (!next.budget_max) next.budget_max = Number(publicText);
+    }
+    return next;
+  }
 
   const assignNumber = (key: string, re: RegExp) => {
     if (!keys.has(key) || !isBlank(next[key])) return;

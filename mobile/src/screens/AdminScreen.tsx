@@ -10,7 +10,7 @@ import {
   FlatList,
   StyleSheet,
   ActivityIndicator,
-  Alert,
+  Alert, Button, TextInput,
 } from 'react-native';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api';
@@ -20,6 +20,8 @@ export default function AdminScreen() {
   const [providers, setProviders] = useState<any[]>([]);
   const [requests, setRequests] = useState<any[]>([]);
   const [audit, setAudit] = useState<any[]>([]);
+  const [reviewId, setReviewId] = useState('');
+  const [reason, setReason] = useState('');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -31,8 +33,9 @@ export default function AdminScreen() {
       const [pRes, rRes, aRes] = await Promise.all([
         api.admin.providers(),
         api.admin.requests(),
-        api.admin.audit(),
+        user?.role === 'admin' ? api.admin.audit() : null,
       ]);
+      if (!pRes.ok || !rRes.ok || (aRes && !aRes.ok)) throw new Error();
       if (pRes.ok) {
         const pData = await pRes.json();
         setProviders(pData.providers || []);
@@ -41,7 +44,7 @@ export default function AdminScreen() {
         const rData = await rRes.json();
         setRequests(rData.requests || []);
       }
-      if (aRes.ok) {
+      if (aRes?.ok) {
         const aData = await aRes.json();
         setAudit(aData.audit || []);
       }
@@ -51,6 +54,15 @@ export default function AdminScreen() {
       setLoading(false);
     }
   };
+
+  async function review(decision: 'approved' | 'rejected') {
+    setLoading(true);
+    try {
+      const res = await api.admin.review(reviewId, decision, reason.trim());
+      if (!res.ok) throw new Error();
+    } catch { Alert.alert('Review unconfirmed', 'Check the refreshed status before retrying.'); }
+    finally { setReviewId(''); setReason(''); await loadData(); }
+  }
 
   if (loading) {
     return (
@@ -71,7 +83,7 @@ export default function AdminScreen() {
 
       <View style={styles.statsRow}>
         <StatCard title="Providers" value={providers.length} color="#1f2937" />
-        <StatCard title="Pending" value={requests.filter((r: any) => r.status === 'provider_pending').length} color="#d97706" />
+        <StatCard title="Pending" value={requests.filter((r: any) => ['matching','quoted'].includes(r.status)).length} color="#d97706" />
         <StatCard title="Confirmed" value={requests.filter((r: any) => r.status === 'confirmed').length} color="#059669" />
         <StatCard title="Audit events" value={audit.length} color="#6b7280" />
       </View>
@@ -81,11 +93,20 @@ export default function AdminScreen() {
         <FlatList
           data={providers}
           renderItem={({ item }) => (
-            <View style={styles.providerRow}>
+            <View><View style={styles.providerRow}>
               <Text style={styles.providerName}>{item.display_name}</Text>
               <Text style={[styles.statusText, { color: item.verification_status === 'verified' ? '#059669' : '#d97706' }]}>
                 {item.verification_status}
               </Text>
+              {user?.role === 'admin' && ['pending','under_review'].includes(item.verification_status) &&
+                <Button title="Review" onPress={() => {setReviewId(item.id); setReason('');}} />}
+            </View>
+            {reviewId === item.id && <View>
+              <Text>Check documents separately before approving. {item.service_areas.join(', ')}</Text>
+              <TextInput accessibilityLabel="Review reason" placeholder="Review reason" maxLength={500} value={reason} onChangeText={setReason}/>
+              <Button title="Approve" disabled={!reason.trim()} onPress={() => review('approved')}/>
+              <Button title="Reject" disabled={!reason.trim()} onPress={() => review('rejected')}/>
+            </View>}
             </View>
           )}
           keyExtractor={(item) => item.id}

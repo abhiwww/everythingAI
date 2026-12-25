@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
 
-export async function runBrowserJourney({ app, root, customer, provider }) {
+export async function runBrowserJourney({ app, root, customer, provider, staff }) {
   const server = await new Promise((resolve, reject) => {
     const listener = app.listen(4000, '127.0.0.1', () => resolve(listener)); listener.on('error', reject);
   });
@@ -27,12 +27,32 @@ export async function runBrowserJourney({ app, root, customer, provider }) {
       await page.getByLabel('Password',{exact:true}).fill('TestPassword123!');
       await page.getByRole('button',{name:'Sign in',exact:true}).click();
     }
+    const adminPage=await browser.newPage();
+    adminPage.setDefaultTimeout(10000);
+    await adminPage.goto('http://127.0.0.1:3107/admin');
+    await adminPage.getByText('Admin access required.').waitFor();
+    await login(adminPage,staff.email,'/chat');
+    await adminPage.getByText('Open workspace').click();
+    const candidate=adminPage.getByRole('row').filter({hasText:'Review Fixture'});
+    await candidate.getByText('Review',{exact:true}).click();
+    await candidate.getByLabel('Decision').selectOption('rejected');
+    await candidate.getByLabel('Review reason').fill('Missing documentation');
+    await candidate.getByRole('button',{name:'Save review'}).click();
+    await candidate.getByText('rejected',{exact:true}).waitFor();
+    await adminPage.reload();
+    await candidate.getByText('rejected',{exact:true}).waitFor();
+    await adminPage.getByText('provider_verify',{exact:true}).first().waitFor();
+    console.log('BROWSER admin denial, review and audit');
     console.log('BROWSER customer login');
-    await login(cp,customer.email,'/');
+    await login(cp,customer.email,'/chat');
     await cp.getByLabel('Message',{exact:true}).fill('2 hours house cleaning in Indiranagar, browser verified clean');
     await cp.getByRole('button',{name:'Send message',exact:true}).click();
     console.log('BROWSER chat request sent');
-    await cp.getByRole('link',{name:'Complete details, review offers and track this request'}).last().click();
+    const reviewLink=cp.getByRole('link',{name:'Complete details, review offers and track this request'}).last();
+    await cp.getByText('Home cleaning · Details needed',{exact:true}).last().waitFor();
+    await cp.reload();
+    await cp.getByText('Home cleaning · Details needed',{exact:true}).last().waitFor();
+    await reviewLink.click();
     const card=cp.locator('article').filter({hasText:'browser verified clean'}).first();
     await card.getByText('Complete or edit details',{exact:true}).click();
     await card.getByLabel('Address',{exact:true}).fill('456 Browser Test Road, Indiranagar');
@@ -71,6 +91,20 @@ export async function runBrowserJourney({ app, root, customer, provider }) {
     const artifacts=path.join(root,'work','browser-artifacts'); await mkdir(artifacts,{recursive:true});
     await customerBooking.screenshot({path:path.join(artifacts,'customer-completed.png')});
     await providerBooking.screenshot({path:path.join(artifacts,'provider-completed.png')});
+    await cp.goto('http://127.0.0.1:3107/chat');
+    await cp.getByLabel('Message',{exact:true}).fill('House cleaning; scope: 2BHK; 2 hours in Indiranagar; address: 42 Test Road; budget 1500; 2099-04-01 11:00');
+    await cp.getByRole('button',{name:'Send message',exact:true}).click();
+    const requestOffers=cp.getByRole('button',{name:'Request offers',exact:true});
+    await requestOffers.waitFor();
+    await cp.reload();
+    await requestOffers.waitFor();
+    await cp.screenshot({path:path.join(artifacts,'draft-reload.png')});
+    await requestOffers.click();
+    await cp.getByText('Home cleaning · Waiting for offers',{exact:true}).last().waitFor();
+    await cp.reload();
+    await cp.getByText('Home cleaning · Waiting for offers',{exact:true}).last().waitFor();
+    assert.equal(await requestOffers.count(),0);
+    assert.deepEqual(errors,[]);
   } finally {
     if(browser) await browser.close();
     web.kill();
