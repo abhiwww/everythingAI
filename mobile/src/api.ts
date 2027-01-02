@@ -122,6 +122,33 @@ async function adoptSession(res: Response): Promise<Response> {
 }
 
 export const api = {
+  payments: {
+    createOrder: async (body: { jobId: string; idempotencyKey: string }) => {
+      const res = await apiRequest('/payments/orders', { method: 'POST', body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) throw Error(data.message || 'Could not start payment.');
+      return data;
+    },
+    verify: async (body: { providerOrderId: string; providerPaymentId: string; signature: string }) => {
+      const res = await apiRequest('/payments/verify', { method: 'POST', body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) throw Error(data.message || 'Payment verification failed.');
+      return data;
+    },
+  },
+  notifications: {
+    registerDevice: async (body: { provider: 'expo' | 'web'; token: string; platform?: string }) => {
+      const res = await apiRequest('/notifications/devices', { method: 'POST', body: JSON.stringify(body) });
+      if (!res.ok) throw Error('Could not register this device for notifications.');
+      return res.json();
+    },
+    list: async () => {
+      const res = await apiRequest('/notifications', { method: 'GET' });
+      const data = await res.json();
+      if (!res.ok) throw Error(data.message || 'Could not load notifications.');
+      return data;
+    },
+  },
   market: async (path: string, body?: object) => {
     const res = await apiRequest('/market' + path, body ? { method: 'POST', body: JSON.stringify(body) } : {});
     const data = await res.json();

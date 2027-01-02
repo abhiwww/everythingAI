@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { api, setToken } from '@/app/lib/api';
+import { CaptchaWidget } from '@/components/CaptchaWidget';
 
 interface SignInProps {
   onLogin: (token: string) => void;
@@ -13,6 +14,7 @@ export function SignIn({ onLogin }: SignInProps) {
   const [role, setRole] = useState<'customer' | 'provider'>('customer');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState('');
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -48,7 +50,12 @@ export function SignIn({ onLogin }: SignInProps) {
     setError('');
     setSubmitting(true);
     try {
-      const res = await api.auth.register({ email: email.trim(), password, role });
+      const res = await api.auth.register({
+        email: email.trim(),
+        password,
+        role,
+        ...(captchaToken ? { captchaToken } : {}),
+      });
       if (res.ok) {
         const data = await res.json();
         setToken(data.token);
@@ -111,6 +118,7 @@ export function SignIn({ onLogin }: SignInProps) {
         <p className="mt-4 text-center text-xs text-slate-500">
           Don&apos;t have an account?
         </p>
+        <CaptchaWidget onToken={setCaptchaToken} />
         <button
           type="button"
           onClick={handleRegister}

@@ -9,7 +9,10 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import Constants from 'expo-constants';
+import * as Notifications from 'expo-notifications';
 import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
 import { api, getRefreshToken, refreshAccessToken, setAuthListeners, setSessionTokens } from '../api';
 
 const ACCESS_TOKEN_KEY = 'shopora_access_token';
@@ -73,6 +76,35 @@ async function clearStoredTokens(): Promise<void> {
   await persistTokens(null, null);
 }
 
+async function registerPushDeviceIfPossible(): Promise<void> {
+  try {
+    if (!Notifications || typeof Notifications.requestPermissionsAsync !== 'function') return;
+    const existing = await Notifications.getPermissionsAsync().catch(() => null);
+    const status = existing?.status === 'granted'
+      ? existing
+      : await Notifications.requestPermissionsAsync().catch(() => null);
+    if (!status || status.status !== 'granted') return;
+    if (Platform.OS === 'android') {
+      await Notifications.setNotificationChannelAsync('default', {
+        name: 'ShoporA updates',
+        importance: Notifications.AndroidImportance.DEFAULT,
+      }).catch(() => undefined);
+    }
+    const projectId = Constants.expoConfig?.extra?.eas?.projectId ?? Constants.easConfig?.projectId;
+    const tokenResult = await Notifications.getExpoPushTokenAsync(projectId ? { projectId } : undefined).catch(() => null);
+    const expoToken = tokenResult?.data;
+    if (expoToken) {
+      await api.notifications.registerDevice({
+        provider: 'expo',
+        token: expoToken,
+        platform: Platform.OS,
+      }).catch(() => undefined);
+    }
+  } catch {
+    // Push registration is best-effort; in-app notifications remain available.
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setTokenState] = useState<string | null>(null);
@@ -114,6 +146,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (res.ok) {
         const data = await res.json();
         setUser(data.user as User);
+        void registerPushDeviceIfPossible();
         return;
       }
       if (res.status === 401 || res.status === 403) {
@@ -126,6 +159,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             if (retry.ok) {
               const data = await retry.json();
               setUser(data.user as User);
+              void registerPushDeviceIfPossible();
               return;
             }
           }
@@ -153,6 +187,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setTokenState(t);
     setUser(u);
     void persistTokens(t, nextRefresh);
+    void registerPushDeviceIfPossible();
   }, []);
 
   const signOut = useCallback(async () => {

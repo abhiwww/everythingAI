@@ -135,6 +135,21 @@ async function adoptSession(res: Response): Promise<Response> {
 }
 
 export const api = {
+  payments: {
+    createOrder: (body: { jobId: string; idempotencyKey: string }) =>
+      request('/payments/orders', { method: 'POST', body: JSON.stringify(body) }),
+    verify: (body: { providerOrderId: string; providerPaymentId: string; signature: string }) =>
+      request('/payments/verify', { method: 'POST', body: JSON.stringify(body) }),
+    get: (id: string) => request(`/payments/${id}`, { method: 'GET' }),
+    byJob: (jobId: string) => request(`/payments/job/${jobId}`, { method: 'GET' }),
+  },
+  notifications: {
+    list: () => request('/notifications', { method: 'GET' }),
+    registerDevice: (body: { provider: 'expo' | 'web'; token: string; platform?: string }) =>
+      request('/notifications/devices', { method: 'POST', body: JSON.stringify(body) }),
+    read: (id: string) => request(`/notifications/${id}/read`, { method: 'POST', body: '{}' }),
+    readAll: () => request('/notifications/read-all', { method: 'POST', body: '{}' }),
+  },
   auth: {
     logout: async () => {
       try {

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { body, param } from 'express-validator';
-import { authenticate, requireRole } from '../../middleware/auth.js';
+import { authenticate, requireRole, requireStepUp } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validation.js';
 import { asyncHandler } from '../../middleware/error.js';
 import { transaction, WorkflowError } from '../../db/transaction.js';
@@ -30,6 +30,7 @@ router.post(
   '/providers/:id/verify',
   authenticate,
   requireRole('admin'),
+  requireStepUp(),
   [
     param('id').isUUID(),
     body('decision').isIn(['approved', 'rejected']),
@@ -107,6 +108,7 @@ router.post(
   '/feature-flags',
   authenticate,
   requireRole('admin'),
+  requireStepUp(),
   [body('name').isString().notEmpty(), body('enabled').isBoolean()],
   validate,
   asyncHandler(async (req, res) => {

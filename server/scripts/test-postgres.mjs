@@ -43,7 +43,7 @@ try {
   await admin.query(`CREATE DATABASE ${dbName} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`);
   const url = new URL(baseUrl); url.pathname = `/${dbName}`;
   process.env.DATABASE_URL = url.toString();
-  process.env.NODE_ENV = 'test'; process.env.DEMO_MODE = 'true'; process.env.LOG_LEVEL = 'silent';
+  process.env.NODE_ENV = 'test'; process.env.DEMO_MODE = 'true'; process.env.LOG_LEVEL = process.env.TEST_LOG_LEVEL || process.env.LOG_LEVEL || 'silent';
   process.env.JWT_ACCESS_SECRET = 'integration-test-secret-with-more-than-32-characters';
   pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
   await test('migration runner applies every migration once and replays safely', async () => {
@@ -52,12 +52,12 @@ try {
     });
     const first = run();
     assert.equal(first.status, 0, first.stderr || first.stdout);
-    assert.match(first.stdout, /Migrations complete: 6 applied/);
+    assert.match(first.stdout, /Migrations complete: 7 applied/);
     const second = run();
     assert.equal(second.status, 0, second.stderr || second.stdout);
     assert.match(second.stdout, /Migrations up to date/);
     await pool.query(await readFile(path.join(root,'migrations/003_booking_integrity.sql'),'utf8'));
-    for (const name of ['005_chat_integrity.sql','006_production_market_auth.sql']) {
+    for (const name of ['005_chat_integrity.sql','006_production_market_auth.sql','007_phase1_payments_notifications.sql']) {
       await pool.query(await readFile(path.join(root,'migrations',name),'utf8'));
     }
   });
@@ -233,6 +233,146 @@ try {
     await send('post',path,customer.token,{type:'pay'}).expect(409);
     await send('post','/market/gps',winner.token,{jobId,fix:pin}).expect(403);
   });
+  const { totpCode, currentTotpStep } = require('../dist/lib/totp.js');
+  const { mockWebhookSignature } = require('../dist/modules/payments/provider.js');
+  await test('phase1 mock payment captures, settles one payout credit, and rejects bad signatures', async () => {
+    const paymentJob = await send('post','/market/jobs',customer.token,{
+      text:'Two bottles of juice',area:'Indiranagar',category:'quick_commerce',
+    }).expect(201);
+    const paymentJobId = paymentJob.body.id;
+    const paymentPath = '/market/jobs/' + paymentJobId;
+    await send('post',paymentPath,provider.token,{type:'accept'}).expect(200);
+    await send('post',paymentPath,provider.token,{type:'quote',amount:250}).expect(200);
+    const paymentOffer = (await send('get','/market',customer.token)).body.feed.find(j => j.id === paymentJobId).offer;
+    await send('post',paymentPath,customer.token,{type:'agree',revision:paymentOffer.revision}).expect(200);
+    await send('post',paymentPath,customer.token,{type:'done'}).expect(200);
+
+    const order = await send('post','/payments/orders',customer.token,{
+      jobId: paymentJobId,
+      idempotencyKey: `integration-${paymentJobId}`,
+    }).expect(201);
+    assert.equal(order.body.provider, 'mock');
+    assert.equal(order.body.payment.amountPaise, 25000);
+    assert.equal(order.body.payment.feePaise, 2500);
+    assert.equal(order.body.payment.netPaise, 22500);
+    assert.ok(order.body.mock?.providerOrderId && order.body.mock?.providerPaymentId && order.body.mock?.signature);
+
+    const badVerify = await send('post','/payments/verify',customer.token,{
+      providerOrderId: order.body.mock.providerOrderId,
+      providerPaymentId: order.body.mock.providerPaymentId,
+      signature: 'bad-signature',
+    });
+    assert.equal(badVerify.status, 400);
+
+    const verified = await send('post','/payments/verify',customer.token,order.body.mock).expect(200);
+    assert.equal(verified.body.payment.status, 'captured');
+    assert.equal(verified.body.payment.providerPaymentId, order.body.mock.providerPaymentId);
+    assert.equal((await pool.query('SELECT count(*)::int n FROM market_payout_credits WHERE payment_id=$1',[verified.body.payment.id])).rows[0].n, 1);
+    assert.equal((await pool.query('SELECT payment_status FROM market_jobs WHERE id=$1',[paymentJobId])).rows[0].payment_status, 'captured');
+
+    const replay = await send('post','/payments/verify',customer.token,order.body.mock).expect(200);
+    assert.equal(replay.body.payment.status, 'captured');
+    assert.equal((await pool.query('SELECT count(*)::int n FROM market_payout_credits WHERE payment_id=$1',[verified.body.payment.id])).rows[0].n, 1);
+    await send('post','/market/jobs/'+paymentJobId,customer.token,{type:'pay'}).expect(409);
+  });
+
+  await test('phase1 signed webhook is idempotent and invalid signatures are audited', async () => {
+    const paymentJob = await send('post','/market/jobs',customer.token,{
+      text:'One milk packet',area:'Indiranagar',category:'quick_commerce',
+    }).expect(201);
+    const paymentJobId = paymentJob.body.id;
+    const paymentPath = '/market/jobs/' + paymentJobId;
+    await send('post',paymentPath,provider.token,{type:'accept'}).expect(200);
+    await send('post',paymentPath,provider.token,{type:'quote',amount:100}).expect(200);
+    const paymentOffer = (await send('get','/market',customer.token)).body.feed.find(j => j.id === paymentJobId).offer;
+    await send('post',paymentPath,customer.token,{type:'agree',revision:paymentOffer.revision}).expect(200);
+    await send('post',paymentPath,customer.token,{type:'done'}).expect(200);
+    const order = await send('post','/payments/orders',customer.token,{
+      jobId: paymentJobId,
+      idempotencyKey: `webhook-${paymentJobId}`,
+    }).expect(201);
+    const payload = {
+      event_id: `evt_${randomUUID()}`,
+      event: 'payment.captured',
+      payload: {
+        payment: {
+          entity: {
+            id: order.body.mock.providerPaymentId,
+            order_id: order.body.mock.providerOrderId,
+            status: 'captured',
+            amount: 10000,
+          },
+        },
+      },
+    };
+    const raw = JSON.stringify(payload);
+    const bad = await api.post('/api/v1/payments/webhook')
+      .set('Content-Type', 'application/json')
+      .set('x-mock-signature', 'invalid')
+      .send(raw);
+    assert.equal(bad.status, 401);
+    assert.equal((await pool.query("SELECT count(*)::int n FROM market_payment_events WHERE signature_valid=false")).rows[0].n >= 1, true);
+
+    const good = await api.post('/api/v1/payments/webhook')
+      .set('Content-Type', 'application/json')
+      .set('x-mock-signature', mockWebhookSignature(Buffer.from(raw)))
+      .send(raw);
+    assert.equal(good.status, 200, JSON.stringify(good.body));
+    assert.equal(good.body.processed, true);
+    const duplicate = await api.post('/api/v1/payments/webhook')
+      .set('Content-Type', 'application/json')
+      .set('x-mock-signature', mockWebhookSignature(Buffer.from(raw)))
+      .send(raw);
+    assert.equal(duplicate.status, 200);
+    assert.equal(duplicate.body.processed, false);
+    assert.equal((await pool.query('SELECT status FROM market_payments WHERE id=$1',[order.body.payment.id])).rows[0].status, 'captured');
+  });
+
+  await test('phase1 notifications, device registration, read receipts, and refund reversal', async () => {
+    await send('post','/notifications/devices',customer.token,{
+      provider:'expo', token:'ExponentPushToken[integration-device]', platform:'android',
+    }).expect(201);
+    await send('post','/notifications/devices',customer.token,{
+      provider:'expo', token:'ExponentPushToken[integration-device]', platform:'android',
+    }).expect(201);
+    assert.equal((await pool.query('SELECT count(*)::int n FROM user_devices WHERE user_id=$1 AND token=$2',[customer.id,'ExponentPushToken[integration-device]'])).rows[0].n, 1);
+
+    const notifications = (await send('get','/notifications?limit=20',customer.token).expect(200)).body.notifications;
+    const notificationRows = (await pool.query('SELECT type, user_id, status FROM notifications ORDER BY created_at DESC LIMIT 20')).rows;
+    assert.ok(notifications.some(n => n.type === 'payment.captured'), `expected payment.captured notification; api=${JSON.stringify(notifications.map(n => n.type))} db=${JSON.stringify(notificationRows)}`);
+    const first = notifications.find(n => n.type === 'payment.captured');
+    assert.ok(first?.id);
+    await send('post','/notifications/'+first.id+'/read',customer.token,{}).expect(200);
+    assert.ok((await pool.query('SELECT read_at FROM notifications WHERE id=$1',[first.id])).rows[0].read_at);
+    await send('post','/notifications/'+first.id+'/read',provider.token,{}).expect(404);
+
+    const captured = (await pool.query("SELECT id FROM market_payments WHERE status='captured' ORDER BY created_at DESC LIMIT 1")).rows[0];
+    assert.ok(captured?.id);
+    const refunded = await send('post','/payments/'+captured.id+'/refund',staff.token,{reason:'Integration refund'}).expect(200);
+    assert.equal(refunded.body.payment.status, 'refunded');
+    assert.equal((await pool.query('SELECT amount_paise FROM market_payout_credits WHERE payment_id=$1',[captured.id])).rows[0].amount_paise, 0);
+  });
+
+  await test('phase1 admin MFA enrollment gates step-up verification', async () => {
+    const setup = await send('post','/auth/mfa/setup',staff.token,{}).expect(200);
+    assert.ok(setup.body.secret && setup.body.otpauthUri);
+    staff.mfaSecret = setup.body.secret;
+    const encrypted = (await pool.query('SELECT mfa_secret_encrypted FROM users WHERE id=$1',[staff.id])).rows[0].mfa_secret_encrypted;
+    assert.ok(encrypted && !encrypted.includes(setup.body.secret));
+
+    const code = totpCode(setup.body.secret, currentTotpStep());
+    await send('post','/auth/mfa/verify',staff.token,{code}).expect(200);
+    await send('post','/auth/mfa/verify',staff.token,{code}).expect(401);
+
+    const nextStep = currentTotpStep() + 1;
+    const nextCode = totpCode(setup.body.secret, nextStep);
+    staff.mfaLastStep = nextStep;
+    const stepUp = await send('post','/auth/mfa/step-up',staff.token,{code:nextCode}).expect(200);
+    assert.ok(stepUp.body.stepUpToken && stepUp.body.expiresIn > 0);
+    const status = await send('get','/auth/mfa/status',staff.token).expect(200);
+    assert.equal(status.body.enabled, true);
+  });
+
   await test('market feed pagination and viewer scoping', async () => {
     const j1 = await send('post','/market/jobs',customer.token,{text:'Need two hours cleaning',area:'Indiranagar',category:'house_cleaning'}).expect(201);
     const j2 = await send('post','/market/jobs',customer.token,{text:'Need one milk packet',area:'Indiranagar',category:'quick_commerce'}).expect(201);
@@ -325,11 +465,35 @@ try {
   const offer = (r,u=provider) => send('post',`/requests/${r.id}/offers`,u.token,{price:800,message:'Supplies included'});
   const accept = (r,o,u=customer,body={confirmation:true}) => send('post',`/requests/${r.id}/offers/${o.id}/accept`,u.token,body);
   async function offered(overrides={}) { const r=await draft(overrides); const c=await confirm(r); assert.equal(c.status,200,JSON.stringify(c.body)); const o=await offer(r); assert.equal(o.status,201,JSON.stringify(o.body)); return [r,o.body.offer]; }
+  // Staff MFA is enabled by the Phase 1 scenario above, so sensitive admin
+  // routes now require a fresh single-use step-up grant per call.
+  let lastStepUpStep = typeof staff.mfaLastStep === 'number' ? staff.mfaLastStep : -1;
+  const mintAdminStepUp = async () => {
+    assert.ok(staff.mfaSecret, 'staff MFA secret unavailable');
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const current = currentTotpStep();
+      const candidate = Math.max(current, lastStepUpStep + 1);
+      if (candidate > current + 1) {
+        // Sleep until the TOTP window catches up; do not spend rate-limit
+        // budget on attempts that cannot be accepted yet.
+        await new Promise(resolve => setTimeout(resolve, Math.max(250, (candidate - 1) * 30000 - Date.now() + 250)));
+        continue;
+      }
+      const minted = await send('post','/auth/mfa/step-up',staff.token,{code: totpCode(staff.mfaSecret, candidate)});
+      if (minted.status === 200) {
+        lastStepUpStep = candidate;
+        return minted.body.stepUpToken;
+      }
+      console.log(`step-up mint attempt failed status=${minted.status} candidate=${candidate} current=${current} body=${JSON.stringify(minted.body)}`);
+      lastStepUpStep = Math.max(lastStepUpStep, candidate);
+    }
+    throw new Error('Could not mint admin step-up token');
+  };
   await test('provider review requires admin and rolls back with its audit trail',async()=>{
     const route='/admin/providers/'+provider.profile+'/verify';
     await send('post',route,customer.token,{decision:'approved'}).expect(403);
     await pool.query("ALTER TABLE admin_audit_events ADD CONSTRAINT fail_review CHECK (false) NOT VALID");
-    await send('post',route,staff.token,{decision:'approved'}).expect(500);
+    await send('post',route,staff.token,{decision:'approved'}).set('x-admin-step-up', await mintAdminStepUp()).expect(500);
     await pool.query('ALTER TABLE admin_audit_events DROP CONSTRAINT fail_review');
     assert.equal((await pool.query('SELECT verification_status FROM provider_profiles WHERE id=$1',[provider.profile])).rows[0].verification_status,'pending');
   });
@@ -337,7 +501,10 @@ try {
     const r=await draft(); assert.equal((await confirm(r)).status,200);
     assert.equal((await offer(r)).status,403);
     assert.deepEqual((await send('get','/providers/inbox',provider.token)).body.requests,[]);
-    for(const u of [provider,otherProvider]) assert.equal((await send('post',`/admin/providers/${u.profile}/verify`,staff.token,{decision:'approved'})).status,200);
+    for(const u of [provider,otherProvider]) {
+      const verifiedProvider = await send('post',`/admin/providers/${u.profile}/verify`,staff.token,{decision:'approved'}).set('x-admin-step-up', await mintAdminStepUp());
+      assert.equal(verifiedProvider.status,200,JSON.stringify(verifiedProvider.body));
+    }
   });
   await test('drafts require customer approval and eligibility filters protect addresses', async()=>{
     const r=await draft(); assert.equal((await offer(r)).status,409);

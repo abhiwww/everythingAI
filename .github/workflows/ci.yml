@@ -24,6 +24,7 @@ jobs:
           cache: npm
           cache-dependency-path: server/package-lock.json
       - run: npm ci
+      - run: npm audit --audit-level=moderate
       - run: npx tsc --noEmit
       - run: npm test -- --runInBand --forceExit
         env:
@@ -91,7 +92,7 @@ jobs:
           for migration in migrations/*.sql; do
             psql -h 127.0.0.1 -U everyday -d everyday_ai -v ON_ERROR_STOP=1 -f "$migration"
           done
-          for migration in migrations/00[2-5]_*.sql; do
+          for migration in migrations/00[2-7]_*.sql; do
             psql -h 127.0.0.1 -U everyday -d everyday_ai -v ON_ERROR_STOP=1 -f "$migration"
           done
       - uses: actions/setup-node@v4
@@ -107,3 +108,6 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://everyday:everyday@127.0.0.1:5432/postgres
           BROWSER_TEST: 'true'
+          FEATURE_PAYMENTS: 'true'
+          PAYMENT_PROVIDER: mock
+          MFA_ENCRYPTION_KEY: ci-mfa-encryption-key-with-at-least-32-chars

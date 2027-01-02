@@ -26,6 +26,8 @@ type Job = {
   area: string;
   name?: string;
   agreed?: number;
+  paid?: { gross: number; fee: number; net: number };
+  paymentStatus?: string;
   offer?: { customer: boolean; revision: string; amount: number };
   rating?: number;
   tasks?: { label: string; checked: boolean; replacement?: string }[];
@@ -42,6 +44,8 @@ type Options = {
   areas: string[];
   visionEnabled: boolean;
   local?: boolean;
+  paymentsEnabled?: boolean;
+  paymentProvider?: string | null;
 };
 function Button({ title, press }: { title: string; press: () => void }) {
   return (
@@ -99,9 +103,10 @@ function LiveButton({ jobId }: { jobId?: string }) {
   );
 }
 
-function Tracking({ job: j, refresh }: { job: Job; refresh: () => Promise<void> }) {
+function Tracking({ job: j, refresh, paymentsEnabled }: { job: Job; refresh: () => Promise<void>; paymentsEnabled?: boolean }) {
   const [message, setMessage] = useState('');
   const [price, setPrice] = useState('');
+  const [paying, setPaying] = useState(false);
   const [samples, setSamples] = useState<string[]>([]);
   const [reference, setReference] = useState<string>();
   const active = ['accepted', 'travelling'].includes(j.state);
@@ -122,6 +127,30 @@ function Tracking({ job: j, refresh }: { job: Job; refresh: () => Promise<void> 
       await refresh();
     } catch (e) {
       failed(e);
+    }
+  }
+  async function payNow() {
+    if (paying || !j.agreed) return;
+    setPaying(true);
+    try {
+      const order = await api.payments.createOrder({ jobId: j.id, idempotencyKey: `job-${j.id}` });
+      if (order.provider === 'razorpay') {
+        Alert.alert('Payment', 'Razorpay checkout is not embedded in this build yet. Complete payment from the web checkout, then pull to refresh.');
+        return;
+      }
+      if (order.mock) {
+        await api.payments.verify({
+          providerOrderId: order.mock.providerOrderId,
+          providerPaymentId: order.mock.providerPaymentId,
+          signature: order.mock.signature,
+        });
+        Alert.alert('ShoporA', 'Payment captured.');
+        await refresh();
+      }
+    } catch (e) {
+      failed(e);
+    } finally {
+      setPaying(false);
     }
   }
   const offer = j.offer;
@@ -262,6 +291,12 @@ function Tracking({ job: j, refresh }: { job: Job; refresh: () => Promise<void> 
             <Button key={stars} title={`${stars}★`} press={() => act('rate', { stars })} />
           ))}
         </View>
+      )}
+      {j.mine && j.state === 'done' && paymentsEnabled && j.agreed && !j.paid && j.paymentStatus !== 'captured' && (
+        <Button title={paying ? 'Processing payment…' : `Pay ₹${j.agreed}`} press={() => void payNow()} />
+      )}
+      {(j.paid || j.paymentStatus === 'captured') && (
+        <Text>Payment captured · ₹{j.paid?.gross ?? j.agreed} total · ₹{j.paid?.fee ?? 0} fee · ₹{j.paid?.net ?? j.agreed} partner payout</Text>
       )}
     </View>
   );
@@ -501,7 +536,7 @@ export default function MarketScreen() {
       {jobs
         .filter((job) => job.mine !== work)
         .map((job) => (
-          <Tracking key={job.id} job={job} refresh={refresh} />
+          <Tracking key={job.id} job={job} refresh={refresh} paymentsEnabled={Boolean(options.paymentsEnabled)} />
         ))}
     </ScrollView>
   );

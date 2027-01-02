@@ -40,6 +40,8 @@ type Options = {
   local: boolean;
   radiusKm?: number;
   visionEnabled?: boolean;
+  paymentsEnabled?: boolean;
+  paymentProvider?: string | null;
 };
 type Worker = { name: string; area: string; skills: string[]; verified: boolean };
 type Job = {
@@ -60,6 +62,8 @@ type Job = {
   agreed?: number;
   rating?: number;
   paid?: { gross: number; fee: number; net: number };
+  paymentStatus?: string;
+  paymentId?: string;
   hasPhoto: boolean;
   sampleCount: number;
   choice?: number;
@@ -124,6 +128,23 @@ async function market(path: string, body?: object) {
   const data = await res.json();
   if (!res.ok) throw Error(data.message || 'Please try again.');
   return data;
+}
+
+let razorpayScriptPromise: Promise<void> | null = null;
+function loadRazorpayCheckout(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if ((window as any).Razorpay) return Promise.resolve();
+  if (!razorpayScriptPromise) {
+    razorpayScriptPromise = new Promise<void>((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+      script.async = true;
+      script.onload = () => resolve();
+      script.onerror = () => reject(Error('Could not load Razorpay checkout.'));
+      document.head.appendChild(script);
+    });
+  }
+  return razorpayScriptPromise;
 }
 
 type Fix = { lat: number; lng: number; accuracy: number };
@@ -359,8 +380,24 @@ export default function Marketplace() {
     };
     poll();
     const timer = setInterval(poll, 3500);
+    let events: EventSource | undefined;
+    try {
+      const source = new EventSource('/api/v1/market/events');
+      events = source;
+      const onEvent = () => {
+        if (navigator.onLine) refresh().catch(report);
+      };
+      source.addEventListener('market.board_changed', onEvent);
+      source.addEventListener('market.job_created', onEvent);
+      source.addEventListener('market.job_action', onEvent);
+      source.addEventListener('market.payment_updated', onEvent);
+      source.addEventListener('market.notification', onEvent);
+    } catch {
+      // Polling remains the fallback when SSE is unavailable behind a proxy.
+    }
     return () => {
       clearInterval(timer);
+      events?.close();
       sequence.current++;
     };
   }, [user, refresh]);
@@ -1023,6 +1060,8 @@ export default function Marketplace() {
                     busy={busy}
                     act={act}
                     demo={options.local}
+                    paymentsEnabled={Boolean(options.paymentsEnabled)}
+                    paymentProvider={options.paymentProvider ?? null}
                   />
                 ))}
               </>
@@ -1174,12 +1213,16 @@ export default function Marketplace() {
 
 function JobCard({
   demo,
+  paymentsEnabled,
+  paymentProvider,
   job: j,
   title,
   busy,
   act,
 }: {
   demo: boolean;
+  paymentsEnabled?: boolean;
+  paymentProvider?: string | null;
   job: Job;
   title: string;
   busy: boolean;
@@ -1224,7 +1267,7 @@ function JobCard({
         </h3>
       )}
       {active && <LiveLocation job={j} />}
-      {(active || j.state === 'done') && <ProgressPanel job={j} demo={demo} busy={busy} act={act} />}
+      {(active || j.state === 'done') && <ProgressPanel job={j} demo={demo} paymentsEnabled={paymentsEnabled} paymentProvider={paymentProvider} busy={busy} act={act} />}
       {j.messages.map((m, i) => (
         <p key={i}>
           <strong>{m.by}: </strong>
@@ -1285,11 +1328,15 @@ function JobCard({
 function ProgressPanel({
   job: j,
   demo,
+  paymentsEnabled,
+  paymentProvider,
   busy,
   act,
 }: {
   job: Job;
   demo: boolean;
+  paymentsEnabled?: boolean;
+  paymentProvider?: string | null;
   busy: boolean;
   act: (path: string, data: object) => Promise<void>;
 }) {
@@ -1301,6 +1348,61 @@ function ProgressPanel({
   const [problem, error] = useState('');
   const done = j.state === 'done';
   const send = (type: string, fields: object = {}) => act('/jobs/' + j.id, { type, ...fields });
+  const [paying, setPaying] = useState(false);
+  async function payNow() {
+    if (paying || !j.agreed) return;
+    setPaying(true);
+    error('');
+    try {
+      const idempotencyKey = `job-${j.id}`;
+      const orderRes = await api.payments.createOrder({ jobId: j.id, idempotencyKey });
+      const order = await orderRes.json() as any;
+      if (!orderRes.ok) throw Error(order.message || 'Could not start payment.');
+      if (order.provider === 'razorpay') {
+        await loadRazorpayCheckout();
+        const Razorpay = (window as any).Razorpay;
+        if (!Razorpay) throw Error('Razorpay checkout could not be loaded. Check your connection and retry.');
+        const result = await new Promise<any>((resolve, reject) => {
+          const checkout = new Razorpay({
+            key: order.keyId,
+            amount: order.payment.amountPaise,
+            currency: order.payment.currency,
+            order_id: order.providerOrderId,
+            name: 'ShoporA',
+            description: 'Completed job payment',
+            theme: { color: '#076249' },
+            handler: (response: any) => resolve(response),
+            modal: { ondismiss: () => reject(Error('Payment cancelled.')) },
+          });
+          checkout.on('payment.failed', () => reject(Error('Payment failed. Please try again.')));
+          checkout.open();
+        });
+        const verifyRes = await api.payments.verify({
+          providerOrderId: result.razorpay_order_id,
+          providerPaymentId: result.razorpay_payment_id,
+          signature: result.razorpay_signature,
+        });
+        const verified = await verifyRes.json() as any;
+        if (!verifyRes.ok) throw Error(verified.message || 'Payment verification failed.');
+      } else if (order.mock) {
+        const verifyRes = await api.payments.verify({
+          providerOrderId: order.mock.providerOrderId,
+          providerPaymentId: order.mock.providerPaymentId,
+          signature: order.mock.signature,
+        });
+        const verified = await verifyRes.json() as any;
+        if (!verifyRes.ok) throw Error(verified.message || 'Payment verification failed.');
+      }
+      await act('/jobs/' + j.id, { type: 'noop-refresh' }).catch(async () => {
+        // Board refresh is handled by the parent poll/SSE effect.
+      });
+      window.location.reload();
+    } catch (e) {
+      error((e as Error).message || 'Payment failed. Please try again.');
+    } finally {
+      setPaying(false);
+    }
+  }
   useEffect(() => {
     if (done || !(j.hasPhoto || j.sampleCount)) return;
     let current = true;
@@ -1467,14 +1569,19 @@ function ProgressPanel({
         </div>
       )}
       {j.rating && <strong>Partner rating · {j.rating}/5</strong>}
-      {done && demo && j.mine && j.agreed && !j.paid && (
+      {done && paymentsEnabled && j.mine && j.agreed && !j.paid && j.paymentStatus !== 'captured' && (
+        <button className="go" disabled={busy || paying} onClick={payNow}>
+          {paying ? 'Processing payment…' : `Pay ₹${j.agreed}`}
+        </button>
+      )}
+      {done && demo && !paymentsEnabled && j.mine && j.agreed && !j.paid && (
         <button className="go" onClick={() => send('pay')}>
           Simulate payment · ₹{j.agreed}
         </button>
       )}
-      {j.paid && (
+      {(j.paid || j.paymentStatus === 'captured') && (
         <small>
-          Demo receipt · ₹{j.paid.gross} total · ₹{j.paid.fee} fee · ₹{j.paid.net} partner payout
+          {demo && !paymentsEnabled ? 'Demo receipt' : 'Payment captured'} · ₹{j.paid?.gross ?? j.agreed} total · ₹{j.paid?.fee ?? 0} fee · ₹{j.paid?.net ?? j.agreed} partner payout
         </small>
       )}
     </fieldset>

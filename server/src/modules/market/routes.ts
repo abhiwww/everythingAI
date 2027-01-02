@@ -1,11 +1,21 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { db, isPostgresConfigured } from '../../db/index.js';
 import { transaction, WorkflowError } from '../../db/transaction.js';
-import { authenticate, requireRole } from '../../middleware/auth.js';
+import { authenticate, requireRole, requireStepUp } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/error.js';
 import { rateLimit } from '../../middleware/rate-limit.js';
+import { config } from '../../config.js';
+import { logger } from '../../logger.js';
+import { publishMarketEvent, subscribeMarketEvents, unsubscribeMarketEvents } from '../../lib/realtime.js';
+import { createNotification } from '../notifications/service.js';
+import {
+  getMarketMediaBytes,
+  putMarketMedia,
+  signedMarketMediaUrl,
+  storageConfiguredForWrite,
+} from '../../lib/storage.js';
 import {
   areas,
   categories,
@@ -167,6 +177,61 @@ function decodeImage(dataUrl: string): Buffer {
   return Buffer.from(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64');
 }
 
+async function insertMarketMedia(
+  q: { query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount: number | null }> },
+  jobId: string,
+  kind: 'photo' | 'sample',
+  dataUrl: string,
+): Promise<void> {
+  const bytes = decodeImage(dataUrl);
+  const stored = storageConfiguredForWrite()
+    ? await putMarketMedia(jobId, kind, bytes)
+    : null;
+  if (stored?.provider === 's3' && stored.key) {
+    // Keep bytea as a verified fallback until object storage reads are proven
+    // in this deployment; background migration can later null it after checks.
+    await q.query(
+      `INSERT INTO market_job_media
+         (id, job_id, kind, mime, data, storage_provider, storage_key, storage_etag, byte_size, content_md5, migrated_at)
+       VALUES ($1, $2, $3, 'image/jpeg', $4, 's3', $5, $6, $7, $8, now())`,
+      [randomUUID(), jobId, kind, bytes, stored.key, stored.etag, stored.byteSize, stored.contentMd5],
+    );
+    return;
+  }
+  await q.query(
+    `INSERT INTO market_job_media (id, job_id, kind, mime, data, storage_provider, byte_size, content_md5)
+     VALUES ($1, $2, $3, 'image/jpeg', $4, 'postgres', $5, $6)`,
+    [randomUUID(), jobId, kind, bytes, bytes.length, stored?.contentMd5 ?? null],
+  );
+}
+
+async function mediaDataUrl(row: any): Promise<string | null> {
+  if (row.storage_key) {
+    const signed = await signedMarketMediaUrl(String(row.storage_key)).catch(() => null);
+    if (signed) return signed;
+    const bytes = await getMarketMediaBytes({ storageKey: row.storage_key, data: row.data }).catch(() => null);
+    return bytes ? `data:image/jpeg;base64,${bytes.toString('base64')}` : null;
+  }
+  if (row.data) return `data:image/jpeg;base64,${Buffer.from(row.data).toString('base64')}`;
+  return null;
+}
+
+async function notifyJobParticipants(jobId: string, customerId: string | null, workerId: string | null, title: string, body: string, type: string): Promise<void> {
+  const recipients = [...new Set([customerId, workerId].filter(Boolean) as string[])];
+  await Promise.all(recipients.map((userId) => createNotification({
+    userId,
+    type,
+    title,
+    body,
+    data: { jobId },
+  }).catch((error) => logger.debug({ err: error, jobId }, 'Market notification creation skipped'))));
+  await publishMarketEvent({
+    type: 'market.job_action',
+    userIds: recipients,
+    jobId,
+  }).catch(() => undefined);
+}
+
 // ---------------------------------------------------------------------------
 // Cursor pagination: (created_at, id) descending.
 // ---------------------------------------------------------------------------
@@ -210,6 +275,11 @@ router.get('/options', (_req, res) =>
     areas: Object.keys(areas),
     categories,
     local,
+    paymentsEnabled: config.featurePayments,
+    paymentProvider: config.featurePayments ? config.paymentProvider : null,
+    storageProvider: config.storageProvider,
+    realtimeEnabled: config.featureRealtime,
+    captchaProvider: config.captchaProvider,
     radiusKm: maxRadiusKm,
     radii: Object.fromEntries(categories.map((c) => [c.id, radiusFor(c.id)])),
     visionEnabled,
@@ -225,6 +295,33 @@ router.post(
 );
 
 router.use(authenticate);
+
+// SSE stream for lightweight board/payment/notification refresh hints.
+router.get(
+  '/events',
+  rateLimit({ windowMs: 60 * 1000, max: 30, name: 'market-events' }),
+  asyncHandler(async (req, res) => {
+    res.set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders?.();
+    const send = (event: string, data: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    send('ready', { userId: req.user!.id, at: new Date().toISOString() });
+    subscribeMarketEvents(req.user!.id, res as Response);
+    const heartbeat = setInterval(() => {
+      try { res.write(': heartbeat\n\n'); } catch { /* closed below */ }
+    }, 25_000);
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribeMarketEvents(req.user!.id, res as Response);
+    });
+  }),
+);
 
 // ---------------------------------------------------------------------------
 // Price guidance (median of recent completed jobs)
@@ -297,14 +394,15 @@ router.get(
     if (!job || ![job.customer, job.worker].includes(id)) throw new WorkflowError(404, 'Unavailable');
     const media = (
       await db().query(
-        'SELECT kind, data FROM market_job_media WHERE job_id = $1 ORDER BY created_at ASC, id ASC',
+        'SELECT kind, data, storage_key FROM market_job_media WHERE job_id = $1 ORDER BY created_at ASC, id ASC',
         [key],
       )
     ).rows;
     let photo: string | undefined;
     const samples: string[] = [];
     for (const row of media) {
-      const url = `data:image/jpeg;base64,${Buffer.from(row.data).toString('base64')}`;
+      const url = await mediaDataUrl(row);
+      if (!url) continue;
       if (row.kind === 'photo' && !photo) photo = url;
       if (row.kind === 'sample') samples.push(url);
     }
@@ -630,6 +728,7 @@ router.post(
 router.post(
   '/verify',
   requireRole('admin'),
+  requireStepUp(),
   asyncHandler(async (req, res) => {
     const { id, revision } = parse(z.object({ id: z.string().uuid(), revision: z.string().uuid() }), req.body);
     if (id === req.user!.id) throw new WorkflowError(403, 'Independent review required.');
@@ -734,13 +833,18 @@ router.post(
             continue; // idempotent retry: keep existing job and media
           }
           if (photo) {
-            await c.query(
-              `INSERT INTO market_job_media (id, job_id, kind, mime, data) VALUES ($1, $2, 'photo', 'image/jpeg', $3)`,
-              [randomUUID(), job.id, decodeImage(photo)],
-            );
+            await insertMarketMedia(c, job.id, 'photo', photo);
           }
         }
       });
+    }
+    if (!local) {
+      // Best-effort realtime hint only; the durable board query remains authoritative.
+      await publishMarketEvent({
+        type: 'market.job_created',
+        userIds: [req.user!.id],
+        jobId: ids[0],
+      }).catch(() => undefined);
     }
     res.status(201).json({ id: ids[0], ids });
   }),
@@ -927,12 +1031,16 @@ router.post(
         if (!row) throw new WorkflowError(404, 'Request unavailable.');
         const job = rowToJob(row);
         const media = (
-          await c.query('SELECT kind, data FROM market_job_media WHERE job_id = $1 ORDER BY created_at ASC, id ASC', [
+          await c.query('SELECT kind, data, storage_key FROM market_job_media WHERE job_id = $1 ORDER BY created_at ASC, id ASC', [
             key,
           ])
         ).rows;
         for (const entry of media) {
-          const url = `data:image/jpeg;base64,${Buffer.from(entry.data).toString('base64')}`;
+          const bytes = entry.data
+            ? Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data)
+            : await getMarketMediaBytes({ storageKey: entry.storage_key }).catch(() => null);
+          if (!bytes) continue;
+          const url = `data:image/jpeg;base64,${bytes.toString('base64')}`;
           if (entry.kind === 'photo') job.details.photo ??= url;
           else (job.details.samples ??= []).push(url);
         }
@@ -961,10 +1069,7 @@ router.post(
           await c.query('DELETE FROM market_job_media WHERE job_id = $1', [key]);
         } else {
           for (const sample of addedSamples) {
-            await c.query(
-              `INSERT INTO market_job_media (id, job_id, kind, mime, data) VALUES ($1, $2, 'sample', 'image/jpeg', $3)`,
-              [randomUUID(), key, decodeImage(sample)],
-            );
+            await insertMarketMedia(c, key, 'sample', sample);
           }
         }
         await c.query(
@@ -983,6 +1088,32 @@ router.post(
         setPosition(`${key}:${workerId}`, null),
         setPosition(`${key}:${customerId}`, null),
       ]);
+    }
+    if (!local) {
+      const titleByType: Record<string, string> = {
+        accept: 'Job accepted',
+        travel: 'Partner is on the way',
+        done: 'Job completed',
+        cancel: 'Job cancelled',
+        message: 'New job message',
+      };
+      const notifyTitle = titleByType[input.type];
+      if (notifyTitle) {
+        await notifyJobParticipants(
+          key,
+          customerId,
+          workerId,
+          notifyTitle,
+          `Update for your ShoporA job: ${notifyTitle}.`,
+          `job.${input.type}`,
+        );
+      } else {
+        await publishMarketEvent({
+          type: 'market.job_action',
+          userIds: [customerId, workerId].filter(Boolean) as string[],
+          jobId: key,
+        }).catch(() => undefined);
+      }
     }
     res.json({ ok: true });
   }),

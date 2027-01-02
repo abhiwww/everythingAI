@@ -19,6 +19,12 @@ import catalogRoutes from './modules/catalog/routes.js';
 import requestRoutes from './modules/requests/routes.js';
 import orderRoutes from './modules/orders/routes.js';
 import marketRoutes from './modules/market/routes.js';
+import paymentRoutes from './modules/payments/routes.js';
+import notificationRoutes from './modules/notifications/routes.js';
+import { closeQueues, scheduleCleanupJobs } from './lib/queue.js';
+import { startRealtimeSubscriber } from './lib/realtime.js';
+import { startBackgroundWorkers } from './lib/workers.js';
+import { selectedPaymentProvider } from './modules/payments/provider.js';
 import { db, isPostgresConfigured, closeDatabase } from './db/index.js';
 import { assertRedisReady, closeRedis } from './redis.js';
 
@@ -35,7 +41,7 @@ const allowedOrigins = new Set(
 );
 
 // Security middleware
-app.use(helmet());
+app.use(helmet({ contentSecurityPolicy: false }));
 app.use(
   cors({
     origin(origin, callback) {
@@ -44,6 +50,15 @@ app.use(
     },
     credentials: true,
   }),
+);
+// Razorpay/mock webhook signatures are verified over the exact raw bytes.
+app.use(
+  '/api/v1/payments/webhook',
+  express.raw({ type: 'application/json', limit: '1mb' }),
+  (req: Request, _res: Response, next: NextFunction) => {
+    (req as Request & { rawBody?: Buffer }).rawBody = req.body as Buffer;
+    next();
+  },
 );
 app.use(express.json({ limit: '1mb' }));
 
@@ -115,6 +130,8 @@ app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/catalog', catalogRoutes);
 app.use('/api/v1/requests', requestRoutes);
 app.use('/api/v1/orders', orderRoutes);
+app.use('/api/v1/notifications', notificationRoutes);
+app.use('/api/v1/payments', paymentRoutes);
 // Marketplace is production-backed (PostgreSQL + Redis). The demo store is
 // never reachable when NODE_ENV=production or DATABASE_URL is absent there.
 if (config.featureMarket) {
@@ -135,6 +152,9 @@ let server: any = null;
 
 async function start(): Promise<void> {
   await assertRedisReady();
+  await startBackgroundWorkers().catch((error) => logger.warn({ err: error }, 'Background workers failed to start'));
+  await startRealtimeSubscriber().catch((error) => logger.warn({ err: error }, 'Realtime subscriber failed to start'));
+  await scheduleCleanupJobs().catch((error) => logger.warn({ err: error }, 'Cleanup scheduling failed'));
   await new Promise<void>((resolve, reject) => {
     server = app.listen(config.port, () => {
       logger.info(
@@ -143,6 +163,8 @@ async function start(): Promise<void> {
           env: config.nodeEnv,
           demo_mode: isDemoMode(),
           market: config.featureMarket,
+          payments: config.featurePayments ? selectedPaymentProvider() : 'disabled',
+          realtime: config.featureRealtime,
         },
         'ShoporA server started',
       );
@@ -177,7 +199,7 @@ async function shutdown(signal: string) {
     if (!server) return resolve();
     server.close(() => resolve());
   });
-  await Promise.allSettled([closeRedis(), closeDatabase()]);
+  await Promise.allSettled([closeQueues(), closeRedis(), closeDatabase()]);
   process.exit(0);
 }
 process.on('SIGTERM', () => void shutdown('SIGTERM'));

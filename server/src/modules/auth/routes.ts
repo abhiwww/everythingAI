@@ -8,6 +8,14 @@ import { db, isPostgresConfigured } from '../../db/index.js';
 import { transaction, WorkflowError } from '../../db/transaction.js';
 import { config } from '../../config.js';
 import { logger } from '../../logger.js';
+import { assertCaptcha, hashOpaqueToken, randomOpaqueToken, verifyCaptcha } from '../../lib/security.js';
+import {
+  decryptTotpSecret,
+  encryptTotpSecret,
+  generateTotpSecret,
+  totpOtpauthUri,
+  verifyTotp,
+} from '../../lib/totp.js';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { hash as argonHash, verify as argonVerify, Algorithm } from '@node-rs/argon2';
@@ -90,6 +98,32 @@ async function verifyDummy(password: string): Promise<void> {
 
 function publicUser(user: { id: string; email?: string | null; role: string; phone?: string | null }) {
   return { id: user.id, email: user.email ?? null, phone: user.phone ?? null, role: user.role };
+}
+
+function captchaTokenFromBody(req: Request): unknown {
+  return req.body?.captchaToken ?? req.body?.turnstileToken ?? req.body?.recaptchaToken;
+}
+
+async function assertRequestCaptcha(req: Request): Promise<void> {
+  const result = await verifyCaptcha(captchaTokenFromBody(req), req.ip ?? null);
+  assertCaptcha(result);
+}
+
+const STEP_UP_MINUTES = 15;
+
+async function createStepUpGrant(q: Queryable, userId: string): Promise<string> {
+  const token = randomOpaqueToken(32);
+  await q.query(
+    `INSERT INTO admin_step_up_grants (id, user_id, expires_at, token_hash)
+     VALUES ($1, $2, $3, $4)`,
+    [
+      uuidv4(),
+      userId,
+      new Date(Date.now() + STEP_UP_MINUTES * 60 * 1000).toISOString(),
+      hashOpaqueToken(token),
+    ],
+  );
+  return token;
 }
 
 function readCookie(req: Request, name: string): string | undefined {
@@ -189,9 +223,13 @@ router.post(
     body('email').isEmail().normalizeEmail(),
     body('password').isString().bail().isLength({ min: 8, max: 128 }),
     body('role').optional().isIn(['customer', 'provider']),
+    body('captchaToken').optional().isString(),
+    body('turnstileToken').optional().isString(),
+    body('recaptchaToken').optional().isString(),
   ],
   validate,
   asyncHandler(async (req, res) => {
+    await assertRequestCaptcha(req);
     const { email, password, role = 'customer' } = req.body;
 
     const existing = await db().query('SELECT id FROM users WHERE email = $1', [email]);
@@ -437,7 +475,7 @@ router.get(
   authenticate,
   asyncHandler(async (req, res) => {
     const result = await db().query(
-      'SELECT id, email, phone, role, is_active, email_verified, phone_verified, language FROM users WHERE id = $1',
+      'SELECT id, email, phone, role, is_active, email_verified, phone_verified, language, mfa_enabled_at FROM users WHERE id = $1',
       [req.user!.id],
     );
     const user = result.rows[0];
@@ -445,7 +483,136 @@ router.get(
       res.status(404).json({ error: 'not_found', message: 'User not found' });
       return;
     }
-    res.json({ user });
+    res.json({ user: { ...user, mfaEnabled: Boolean(user.mfa_enabled_at) } });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Admin MFA (TOTP enrollment + short-lived step-up grants)
+// ---------------------------------------------------------------------------
+
+router.get(
+  '/mfa/status',
+  authenticate,
+  asyncHandler(async (req, res) => {
+    const result = await db().query(
+      'SELECT mfa_enabled_at FROM users WHERE id = $1',
+      [req.user!.id],
+    );
+    const user = result.rows[0];
+    res.json({
+      enabled: Boolean(user?.mfa_enabled_at),
+      requiredForAdmin: config.requireAdminMfa && (req.user!.role === 'admin' || req.user!.role === 'support'),
+    });
+  }),
+);
+
+router.post(
+  '/mfa/setup',
+  authenticate,
+  rateLimit({ windowMs: 15 * 60 * 1000, max: 10, name: 'mfa-setup' }),
+  asyncHandler(async (req, res) => {
+    if (!['admin', 'support'].includes(req.user!.role)) {
+      throw new WorkflowError(403, 'MFA setup is available to administrators and support staff.');
+    }
+    const secret = generateTotpSecret();
+    const encrypted = encryptTotpSecret(secret);
+    await db().query(
+      'UPDATE users SET mfa_secret_encrypted = $2, mfa_updated_at = now() WHERE id = $1',
+      [req.user!.id, encrypted],
+    );
+    const account = req.user!.email || req.user!.id;
+    res.json({
+      secret,
+      otpauthUri: totpOtpauthUri(secret, account),
+      issuer: config.mfaIssuer,
+    });
+  }),
+);
+
+router.post(
+  '/mfa/verify',
+  authenticate,
+  rateLimit({ windowMs: 15 * 60 * 1000, max: 20, name: 'mfa-verify' }),
+  [body('code').isString().notEmpty()],
+  validate,
+  asyncHandler(async (req, res) => {
+    const code = String(req.body.code ?? '');
+    const result = await db().query(
+      'SELECT mfa_secret_encrypted, mfa_enabled_at, mfa_last_step FROM users WHERE id = $1',
+      [req.user!.id],
+    );
+    const user = result.rows[0];
+    const secret = decryptTotpSecret(user?.mfa_secret_encrypted);
+    if (!secret) throw new WorkflowError(400, 'Start MFA setup before verifying a code.');
+    const verification = verifyTotp(secret, code, user?.mfa_last_step ?? null);
+    if (!verification.valid || verification.step === undefined) {
+      throw new WorkflowError(401, 'That authenticator code is incorrect or has already been used.');
+    }
+    await db().query(
+      'UPDATE users SET mfa_enabled_at = COALESCE(mfa_enabled_at, now()), mfa_last_step = $2, mfa_updated_at = now() WHERE id = $1',
+      [req.user!.id, verification.step],
+    );
+    res.json({ enabled: true, verifiedStep: verification.step });
+  }),
+);
+
+router.post(
+  '/mfa/step-up',
+  authenticate,
+  rateLimit({ windowMs: 15 * 60 * 1000, max: 20, name: 'mfa-step-up' }),
+  [body('code').isString().notEmpty()],
+  validate,
+  asyncHandler(async (req, res) => {
+    const code = String(req.body.code ?? '');
+    const granted = await run(async (q) => {
+      const result = await q.query(
+        'SELECT mfa_secret_encrypted, mfa_enabled_at, mfa_last_step FROM users WHERE id = $1',
+        [req.user!.id],
+      );
+      const user = result.rows[0];
+      const secret = decryptTotpSecret(user?.mfa_secret_encrypted);
+      if (!secret || !user?.mfa_enabled_at) return null;
+      const verification = verifyTotp(secret, code, user?.mfa_last_step ?? null);
+      if (!verification.valid || verification.step === undefined) return null;
+      await q.query(
+        'UPDATE users SET mfa_last_step = $2, mfa_updated_at = now() WHERE id = $1',
+        [req.user!.id, verification.step],
+      );
+      const stepUpToken = await createStepUpGrant(q, req.user!.id);
+      return { stepUpToken, expiresIn: STEP_UP_MINUTES * 60 };
+    });
+    if (!granted) throw new WorkflowError(401, 'That authenticator code is incorrect or has already been used.');
+    res.json(granted);
+  }),
+);
+
+router.post(
+  '/mfa/disable',
+  authenticate,
+  rateLimit({ windowMs: 15 * 60 * 1000, max: 10, name: 'mfa-disable' }),
+  [body('code').isString().notEmpty(), body('password').optional().isString()],
+  validate,
+  asyncHandler(async (req, res) => {
+    const result = await db().query(
+      'SELECT mfa_secret_encrypted, mfa_enabled_at, mfa_last_step, password_hash FROM users WHERE id = $1',
+      [req.user!.id],
+    );
+    const user = result.rows[0];
+    const secret = decryptTotpSecret(user?.mfa_secret_encrypted);
+    if (!secret || !user?.mfa_enabled_at) throw new WorkflowError(400, 'MFA is not enabled.');
+    const verification = verifyTotp(secret, String(req.body.code ?? ''), user?.mfa_last_step ?? null);
+    if (!verification.valid) throw new WorkflowError(401, 'That authenticator code is incorrect or has already been used.');
+    if (user.password_hash && req.body.password) {
+      const passwordOk = await comparePassword(String(req.body.password), user.password_hash);
+      if (!passwordOk) throw new WorkflowError(401, 'Password is incorrect.');
+    }
+    await db().query(
+      'UPDATE users SET mfa_secret_encrypted = NULL, mfa_enabled_at = NULL, mfa_last_step = NULL, mfa_updated_at = now() WHERE id = $1',
+      [req.user!.id],
+    );
+    await db().query('DELETE FROM admin_step_up_grants WHERE user_id = $1', [req.user!.id]);
+    res.json({ enabled: false });
   }),
 );
 
@@ -530,6 +697,7 @@ router.post(
     keyGenerator: (req) => normalizePhone(req.body?.phone) ?? undefined,
   }),
   asyncHandler(async (req, res) => {
+    await assertRequestCaptcha(req);
     const phone = normalizePhone(req.body?.phone);
     if (!phone) {
       res.status(400).json({ error: 'bad_request', message: 'Enter a valid 10-digit Indian mobile number.' });
